@@ -1,0 +1,1201 @@
+//@version=6
+// ═════════════════════════════════════════════════════════════════════════════
+// XAU ORDER BLOCK — higher-timeframe zones + lower-timeframe entries
+//
+// READ THIS FIRST — WHAT THIS TOOL IS, AND WHAT IT IS NOT
+//   Every arrow, box and number here is a STUDY AND BACKTESTING AID. None of
+//   it is a guaranteed trade, a recommendation, or financial advice.
+//   The honest state of the evidence on this method:
+//     · No peer-reviewed study tests order blocks or fair value gaps.
+//     · The best self-published placebo tests (real zones vs random zones of
+//       the same size) found NO measurable edge: about -0.87 percentage points
+//       for order blocks and -0.04 for fair value gaps.
+//     · A well-known 100-order-block backtest (43% wins at 1:2) is not
+//       statistically distinguishable from breakeven before costs.
+//   So the definition alone is not an edge. Any edge has to come from the
+//   context filters, the execution and the risk control — and you have to
+//   verify that yourself, on gold, with your own costs, on out-of-sample data,
+//   at small size. About 7 in 10 retail CFD accounts lose money.
+//
+// HOW IT WORKS, IN PLAIN ENGLISH
+//   PART 1 — on a HIGHER timeframe (HTF, default 15 minutes) the script marks:
+//     · market structure: BOS (trend continues) and MSS (trend may be turning)
+//     · fair value gaps (FVG): 3-candle price gaps, drawn PINK
+//     · order blocks (OB): the last opposite-colour candle before a strong
+//       move that left a gap AND broke structure, drawn LIGHT GRAY
+//   PART 2 — on a LOWER timeframe (your chart, default 1 minute or less) it
+//     looks for an entry when price comes back and taps one of those zones for
+//     the FIRST time, confirmed by a 1-minute inversion FVG and/or a 1-minute
+//     market structure shift, optionally filtered by killzone and HTF trend.
+//
+// NON-REPAINTING, AND HOW THAT IS GUARANTEED
+//   Every HTF value is read as expr[1] through request.security with
+//   barmerge.lookahead_off. lookahead_off on its own still lets the DEVELOPING
+//   higher-timeframe candle update while it forms; the [1] is what makes it
+//   safe, because it returns only the last CLOSED HTF candle. That costs up to
+//   one HTF candle of lag, which is the correct trade: a zone that never moves
+//   is worth more than a zone that appears early and then shifts.
+//   Entry signals additionally require barstate.isconfirmed, so a signal is
+//   printed only on a closed chart candle and never flickers intrabar.
+//   The one deliberate exception is the "first touch" test, which uses the
+//   live candle's high/low. That cannot repaint: a high can only rise and a
+//   low can only fall, so once a zone is touched it stays touched.
+//
+// WHERE THE RULES COME FROM (one explicit rule set, not a vote)
+//   · A BREAK is a candle BODY CLOSE beyond a swing. A wick through it is a
+//     LIQUIDITY SWEEP, not a break. This keeps the two words from meaning the
+//     same thing.
+//   · An FVG must be at least 0.25 x ATR(14) of its own timeframe, otherwise
+//     on gold you collect noise smaller than the spread.
+//   · An order block is drawn WICK TO WICK, and its "mean threshold" is 50% of
+//     that full range.
+//   · First tap only. One signal per zone. A zone dies when a body closes
+//     beyond its far edge.
+//   · Times are Philippine Time (UTC+8, no daylight saving). Gold's rollover
+//     break is 06:00-07:00 PHT in winter, which is also the daily reset.
+//     London killzone 15:00-18:00 PHT, New York AM 20:00-23:00 PHT in winter;
+//     both shift ONE HOUR EARLIER during US daylight saving, which is why
+//     every session time below is an editable input.
+//
+// GOLD CONTRACT MATH USED FOR SIZING
+//   1.00 lot of XAUUSD = 100 oz, so a $1 move = $100 per lot.
+//   Lots = (account equity x risk %) / (stop distance in $ x 100), rounded DOWN.
+// ═════════════════════════════════════════════════════════════════════════════
+
+indicator("XAU Order Block — HTF Zones + LTF Entries", "XAU OB", overlay = true,
+     max_boxes_count = 500, max_lines_count = 500, max_labels_count = 500)
+
+// ═════════════════════════════════════════════════════════════════════════════
+// INPUT GROUPS — the headings you will see in the settings window, in order
+// ═════════════════════════════════════════════════════════════════════════════
+string gHtf  = "Higher Timeframe"
+string gOb   = "Order Blocks"
+string gFvg  = "Fair Value Gaps"
+string gStr  = "Structure"
+string gSig  = "Entry Signals"
+string gRisk = "Risk & Targets"
+string gSess = "Sessions (PHT)"
+string gCol  = "Colors"
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 1 · HIGHER TIMEFRAME
+// ═════════════════════════════════════════════════════════════════════════════
+string htfTf = input.timeframe("15", "Zone timeframe", group = gHtf,
+     tooltip = "The timeframe used to FIND order blocks, gaps and structure. '15' means 15 minutes. Everything is measured on CLOSED candles of this timeframe, so a zone never moves after it is drawn. You can keep your chart on 1 minute and still see 15-minute zones. Course recommendation for gold: H4/H1 for bias, M15 for the zone, M1 for the entry.")
+
+bool showHtfInfo = input.bool(true, "Warn when the chart timeframe is too high", group = gHtf,
+     tooltip = "Turns on a warning in the status table when your chart timeframe is HIGHER than the zone timeframe. In that case one chart candle hides several HTF candles and some zones cannot be drawn. Keep the chart at or below the zone timeframe.")
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 2 · ORDER BLOCKS
+// ═════════════════════════════════════════════════════════════════════════════
+bool showOb = input.bool(true, "Show order block boxes", group = gOb,
+     tooltip = "Draw the LIGHT GRAY order block zones. An order block is the last opposite-colour candle before a strong move that (a) left a fair value gap and (b) broke market structure. The theory is that this is where the move was launched from; the evidence that it marks institutional orders is weak, so treat it as a level to test.")
+
+int obLookback = input.int(20, "Look back this many HTF candles for the OB candle", minval = 3, maxval = 60, group = gOb,
+     tooltip = "When structure breaks, the script walks BACK this many higher-timeframe candles to find the last opposite-colour candle. 20 is plenty on 15 minutes. Larger values can pick up candles far away from the move, which is usually not what you want.")
+
+bool obMergeToGap = input.bool(false, "Merge the OB candle up to the gap (course 'B-case')", group = gOb,
+     tooltip = "OFF (default): the box is exactly one candle, high to low. ON: if one or two small candles sit between the opposite-colour candle and the candle that actually created the gap, the box is widened to cover all of them. The two main schools of thought disagree here, which is why this is a switch you can test both ways rather than a hard rule.")
+
+bool showObMid = input.bool(true, "Show the 50% mean-threshold line", group = gOb,
+     tooltip = "Draws a dashed line at the middle of the order block. Many traders place limit orders here instead of at the edge: it halves the stop distance, but price often turns before reaching it, so you get a better reward-to-risk on fewer fills.")
+
+int obTransp = input.int(80, "Box transparency %", minval = 0, maxval = 100, group = gOb,
+     tooltip = "0 = solid colour, 100 = invisible. 80 is a light tint you can still read candles through.")
+
+int obMitTransp = input.int(92, "Transparency after the first touch %", minval = 0, maxval = 100, group = gOb,
+     tooltip = "Once price has touched a zone it is 'used up' (first tap only), so it fades to this transparency and stops extending to the right. It stays on the chart as a record of what happened.")
+
+int maxOb = input.int(10, "Maximum order block boxes kept", minval = 1, maxval = 100, group = gOb,
+     tooltip = "Keeps the chart readable. When a new order block appears and this limit is reached, the OLDEST one is deleted first.")
+
+string brokenMode = input.string("Outline only", "When a zone is invalidated", options = ["Outline only", "Delete"], group = gOb,
+     tooltip = "A zone is INVALIDATED when a candle BODY closes beyond its far edge, which means the level failed. 'Outline only' keeps an empty box so you can study the failure; 'Delete' removes it for a cleaner chart. This setting also applies to fair value gap boxes.")
+
+string invalidateOn = input.string("HTF candle close", "A zone is invalidated by a body close on",
+     options = ["HTF candle close", "Chart candle close"], group = gOb,
+     tooltip = "Which candle has to close beyond the far edge for the zone to count as broken. 'HTF candle close' is the faithful reading of the rule, because the zone belongs to the higher timeframe — a 15-minute zone is killed by a 15-minute body close. 'Chart candle close' reacts far sooner on a 1-minute chart, and kills more zones. This setting applies to fair value gap boxes too.")
+
+bool useExpiry = input.bool(true, "Expire zones that are never touched by the day's end", group = gOb,
+     tooltip = "A zone that price never came back to by the end of the trading day stops extending at the day's end. The day boundary is set under 'Sessions (PHT)' and defaults to 06:00 Philippine Time, gold's daily rollover. This setting also applies to fair value gap boxes.")
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 3 · FAIR VALUE GAPS
+// ═════════════════════════════════════════════════════════════════════════════
+bool showFvg = input.bool(true, "Show fair value gap boxes", group = gFvg,
+     tooltip = "Draw the PINK gap zones. A bullish fair value gap exists when candle 1's high is BELOW candle 3's low, so price skipped a price range. A bearish gap is the mirror. Note: controlled tests comparing real gaps with random zones of the same size found no edge, so use them as context, not as a reason on their own.")
+
+float gapMult = input.float(0.25, "Minimum gap size (x ATR)", minval = 0.0, maxval = 3.0, step = 0.05, group = gFvg,
+     tooltip = "Ignores tiny gaps. The gap must be at least this multiple of ATR(14) measured on its OWN timeframe. On gold a $0.20 'gap' on the 1-minute chart is smaller than a news spread spike, which is why a floor is needed. 0.25 is the course default and is a design choice to test, not a standard.")
+
+int atrLen = input.int(14, "ATR length used for the gap filter", minval = 2, maxval = 100, group = gFvg,
+     tooltip = "The number of candles in the Average True Range used by the minimum-gap filter. 14 is the normal setting.")
+
+bool showFvgLabel = input.bool(true, "Show a small 'FVG' label with an explanation", group = gFvg,
+     tooltip = "Adds a tiny label inside each gap. Hover it to see the gap's price range, its size in dollars, and its 50% line (called consequent encroachment, the 'decision line').")
+
+int fvgTransp = input.int(80, "Box transparency %", minval = 0, maxval = 100, group = gFvg,
+     tooltip = "0 = solid colour, 100 = invisible.")
+
+int fvgMitTransp = input.int(92, "Transparency after the first touch %", minval = 0, maxval = 100, group = gFvg,
+     tooltip = "A gap fades to this once price has traded back into it.")
+
+int maxFvg = input.int(10, "Maximum fair value gap boxes kept", minval = 1, maxval = 100, group = gFvg,
+     tooltip = "When a new gap appears and this limit is reached, the OLDEST gap box is deleted first.")
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 4 · STRUCTURE
+// ═════════════════════════════════════════════════════════════════════════════
+int pivLen = input.int(5, "Swing lookback (candles each side)", minval = 1, maxval = 30, group = gStr,
+     tooltip = "A swing high is a candle whose high is above the highs of this many candles on BOTH sides; a swing low is the mirror. 5 means 5 left and 5 right, so a swing is confirmed 5 HTF candles after it happened. No source standardises this number — it is a rule you fix and then keep fixed, otherwise your structure labels change every time you look.")
+
+bool showStruct = input.bool(true, "Show BOS / MSS lines and labels", group = gStr,
+     tooltip = "Marks each structure break with a thin dotted line at the broken level and a small label. BOS = Break of Structure, the trend continues. MSS = Market Structure Shift, the trend may be turning. Hover a label for a sentence explaining what happened.")
+
+int maxStruct = input.int(20, "Maximum BOS / MSS markers kept", minval = 1, maxval = 100, group = gStr,
+     tooltip = "Older markers are deleted first so the chart stays readable and the script stays inside TradingView's drawing limits.")
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 5 · ENTRY SIGNALS
+// ═════════════════════════════════════════════════════════════════════════════
+bool enableSignals = input.bool(true, "Show entry signals", group = gSig,
+     tooltip = "Master switch for the BUY / SELL arrows and their trade plans. Turn it off to use the script as a zone-marking tool only.")
+
+int sigMaxTfMin = input.int(1, "Only show signals on charts of N minutes or less", minval = 1, maxval = 240, group = gSig,
+     tooltip = "Entries are a lower-timeframe job. With 1, arrows appear only on the 1-minute chart (and on seconds charts). Set it to 5 if you prefer to take the same model on the 5-minute chart. Zones are always drawn, whatever this says.")
+
+string confirmMode = input.string("Any one", "1-minute confirmation required", options = ["Any one", "Both"], group = gSig,
+     tooltip = "'Any one' fires when EITHER an inversion fair value gap OR a market structure shift appears on your chart timeframe. 'Both' demands the two together: far fewer signals, and in theory better ones. Test both before choosing.")
+
+bool useIfvg = input.bool(true, "Confirmation: inversion fair value gap (IFVG)", group = gSig,
+     tooltip = "An opposite-direction gap that gets CLOSED THROUGH by a candle body flips polarity and becomes an inversion gap. For a BUY, a bearish 1-minute gap is closed through upwards. A body close is required, because a wick through it is only a probe.")
+
+bool useMss = input.bool(true, "Confirmation: market structure shift (MSS)", group = gSig,
+     tooltip = "For a BUY, a candle body closes above the last LOWER HIGH on your chart timeframe, which says the short-term downtrend just broke. The mirror applies to a SELL.")
+
+int ltfPiv = input.int(3, "Chart-timeframe swing lookback", minval = 1, maxval = 20, group = gSig,
+     tooltip = "The same swing rule as the Structure group, but applied to your chart timeframe for the entry trigger and for finding the swing the stop goes behind. 3 suits the 1-minute chart; larger values give slower, cleaner swings.")
+
+int confirmWindow = input.int(20, "Candles allowed between the zone tap and the confirmation", minval = 1, maxval = 200, group = gSig,
+     tooltip = "Price taps the zone, then you wait for the 1-minute confirmation. This is how long that wait may last, in chart candles. Too small and you miss real reactions; too large and the 'confirmation' no longer has anything to do with the tap.")
+
+bool useKz = input.bool(true, "Filter: only signal inside a killzone", group = gSig,
+     tooltip = "Restricts signals to the London and New York AM windows set under 'Sessions (PHT)'. These are the hours when gold usually moves; outside them, moves are smaller and spreads are relatively larger. Session timing evidence is weak, so treat this as a filter to test.")
+
+bool useTrendFilter = input.bool(true, "Filter: only trade with the HTF trend", group = gSig,
+     tooltip = "Only allows BUYs when the last higher-timeframe structure break was bullish, and SELLs when it was bearish. This is the filter that stops you buying a bullish zone inside a clean downtrend, which is the classic way these setups fail.")
+
+bool oneSignalPerZone = input.bool(true, "Only one signal per zone", group = gSig,
+     tooltip = "Order blocks are treated as one-time use: the first tap is the trade. With this on, a zone can never produce a second arrow, even if price returns.")
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 6 · RISK & TARGETS
+// ═════════════════════════════════════════════════════════════════════════════
+float acctSize = input.float(1000.0, "Account size ($)", minval = 1.0, step = 100.0, group = gRisk,
+     tooltip = "Your account equity in US dollars. Used only to work out the lot size shown in the signal tooltip. Nothing here places an order.")
+
+float riskPct = input.float(1.0, "Risk per trade (%)", minval = 0.01, maxval = 100.0, step = 0.1, group = gRisk,
+     tooltip = "The share of the account you are willing to lose if the stop is hit. 1% is the course default. Be aware of the small-account floor: at the 0.01 minimum lot each $1 of stop distance costs $1, so on a $1,000 account with a $7 stop you cannot risk much less than about 0.7%.")
+
+float slBuffer = input.float(0.40, "Stop buffer beyond the swing ($)", minval = 0.0, step = 0.05, group = gRisk,
+     tooltip = "Extra room added beyond the 1-minute swing, in dollars of gold price (NOT 'pips' — brokers disagree on what a gold pip is). $0.40 is roughly twice a typical raw spread. It matters more on sells, because most charts plot the bid while a sell's stop fills at the ask.")
+
+float tp1R = input.float(1.0, "TP1 (risk multiple)", minval = 0.1, step = 0.1, group = gRisk,
+     tooltip = "The first target, measured in R. 1R means the same distance as your stop. Breakeven win rate is 1/(1+R): you need 50% at 1R, 33.3% at 2R, 25% at 3R — before costs.")
+
+float tp2R = input.float(2.0, "TP2 (risk multiple)", minval = 0.1, step = 0.1, group = gRisk,
+     tooltip = "The second target in R. The course tests a flat 2R exit, and asks that the first opposing liquidity pool be at least 2R away before the trade is taken at all.")
+
+bool useTp3 = input.bool(true, "TP3 at the nearest opposing HTF liquidity", group = gRisk,
+     tooltip = "Adds a third target at the last higher-timeframe swing high (for a BUY) or swing low (for a SELL) — the place where opposing stop orders are most likely resting. It is skipped when that level is already behind price.")
+
+bool showPlanLines = input.bool(true, "Draw Entry / Stop / Target lines", group = gRisk,
+     tooltip = "Draws short horizontal lines with price labels at the entry (white), the stop (red) and each target (green). They are deleted automatically as soon as price touches the stop or the final target.")
+
+int planBars = input.int(20, "Length of the plan lines (candles)", minval = 5, maxval = 200, group = gRisk,
+     tooltip = "How far to the right the Entry / Stop / Target lines are drawn, in chart candles.")
+
+int maxPlans = input.int(4, "Maximum trade plans drawn at once", minval = 1, maxval = 20, group = gRisk,
+     tooltip = "Caps how many sets of Entry / Stop / Target lines can sit on the chart together. The oldest set is removed first.")
+
+int stopLook = input.int(10, "Candles used to find the signal swing", minval = 2, maxval = 60, group = gRisk,
+     tooltip = "The stop goes beyond the lower of the last chart-timeframe swing low and the lowest low of this many candles (mirrored for sells). This keeps the stop behind the actual move that produced the signal.")
+
+float minStop = input.float(1.0, "Minimum stop distance ($)", minval = 0.01, step = 0.1, group = gRisk,
+     tooltip = "Signals whose stop would be tighter than this are discarded. Two reasons: a $0.20 stop makes the lot-size formula spit out an absurd number, and on gold a stop that tight is mostly spread — about $0.21 per ounce of cost is over 1R of a $0.20 stop. $1.00 is a sane floor for a 1-minute entry.")
+
+float lotStep = input.float(0.01, "Broker lot step", minval = 0.001, step = 0.001, group = gRisk,
+     tooltip = "The smallest lot increment your broker accepts. Lot size is always rounded DOWN to this step, never up, so the risk shown can only be smaller than your target risk, never larger.")
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 7 · SESSIONS (PHT) — Philippine Time is UTC+8 and never changes for DST,
+//     so it is the New York and London clocks that move under your feet.
+// ═════════════════════════════════════════════════════════════════════════════
+string tzStr = input.string("UTC+8", "Timezone", group = gSess,
+     tooltip = "All session times below are read in this timezone. 'UTC+8' is Philippine Time, which has no daylight saving. Leave it alone unless you want to think in a different clock.")
+
+string londonSess = input.session("1500-1800", "London killzone", group = gSess,
+     tooltip = "London Open killzone in Philippine Time. 1500-1800 is correct in WINTER (US standard time). During US daylight saving (roughly mid-March to early November) change it to 1400-1700. This is the single most common mistake with killzone indicators.")
+
+string nyAmSess = input.session("2000-2300", "New York AM killzone", group = gSess,
+     tooltip = "New York AM killzone in Philippine Time. 2000-2300 is correct in WINTER. During US daylight saving change it to 1900-2200. US data at 8:30am New York lands at 21:30 PHT in winter, inside this window.")
+
+string rollSess = input.session("0600-0700", "Rollover — no signals", group = gSess,
+     tooltip = "The COMEX daily break and broker rollover: spreads widen enormously and a wick here can look like a zone touch that no real order would have filled. No signal is allowed inside this window. 0600-0700 PHT in winter, 0500-0600 in summer.")
+
+int resetHour = input.int(6, "Trading day resets at (hour)", minval = 0, maxval = 23, group = gSess,
+     tooltip = "The hour, in the timezone above, where one trading day ends and the next begins. 6 means 06:00 PHT, gold's daily rollover. Untouched zones from the previous day stop extending here.")
+
+int resetMin = input.int(0, "Trading day resets at (minute)", minval = 0, maxval = 59, group = gSess,
+     tooltip = "The minute part of the day reset, for brokers whose server day does not start exactly on the hour.")
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 8 · COLORS
+// ═════════════════════════════════════════════════════════════════════════════
+color obBullCol = input.color(color.rgb(176, 176, 176), "Bullish order block", group = gCol,
+     tooltip = "Light gray by design: an order block is a location, not a signal, and a loud colour makes you trade it without the rest of the checklist.")
+color obBearCol = input.color(color.rgb(176, 176, 176), "Bearish order block", group = gCol,
+     tooltip = "Light gray by default, the same as the bullish zone. Change one of them if you prefer to tell the two apart by colour instead of by position.")
+color fvgBullCol = input.color(color.rgb(255, 77, 166), "Bullish fair value gap", group = gCol,
+     tooltip = "Pink by default, as in the course material.")
+color fvgBearCol = input.color(color.rgb(255, 77, 166), "Bearish fair value gap", group = gCol,
+     tooltip = "Pink by default. Change one of them if you want bullish and bearish gaps to look different.")
+color structCol = input.color(color.rgb(120, 123, 134), "BOS / MSS lines", group = gCol,
+     tooltip = "Colour of the thin dotted line drawn at a broken swing level.")
+color buyCol = input.color(color.rgb(0, 200, 110), "BUY signal", group = gCol,
+     tooltip = "Colour of the BUY arrow and of take-profit lines.")
+color sellCol = input.color(color.rgb(242, 54, 69), "SELL signal", group = gCol,
+     tooltip = "Colour of the SELL arrow and of stop-loss lines.")
+color entryLnCol = input.color(color.rgb(255, 255, 255), "Entry line", group = gCol,
+     tooltip = "Colour of the entry line in a drawn trade plan.")
+color tblBgCol = input.color(color.rgb(20, 23, 34), "Status table background", group = gCol,
+     tooltip = "Background of the small status table in the top-right corner.")
+color tblTxtCol = input.color(color.rgb(220, 222, 230), "Status table text", group = gCol,
+     tooltip = "Text colour of the status table.")
+
+// ═════════════════════════════════════════════════════════════════════════════
+// DATA TYPES — one "Zone" object per order block or gap, so each box carries
+// its own state (touched? broken? expired? already signalled?) with it.
+// Booleans are given explicit defaults, because an unset boolean field would
+// be `na`, and `not na` is also `na`, which would silently skip every test.
+// ═════════════════════════════════════════════════════════════════════════════
+type Zone
+    bool   bull        = false
+    bool   isOb        = false
+    float  top         = na
+    float  bot         = na
+    float  mid         = na
+    int    lt          = 0
+    int    dayKey      = 0
+    bool   mitigated   = false
+    bool   invalidated = false
+    bool   expired     = false
+    bool   signalled   = false
+    int    tapBar      = na
+    float  sinceLow    = na
+    float  sinceHigh   = na
+    bool   hasDraw     = false
+    color  col         = color.gray
+    box    bx          = na
+    line   ln          = na
+    label  lb          = na
+    string info        = ""
+
+type Gap
+    bool   bull = false
+    float  top  = na
+    float  bot  = na
+    bool   dead = false
+
+type Plan
+    bool   isBuy = false
+    float  entry = na
+    float  sl    = na
+    float  tpEnd = na
+    bool   live  = false
+    line   l1    = na
+    line   l2    = na
+    line   l3    = na
+    line   l4    = na
+    line   l5    = na
+    label  b1    = na
+    label  b2    = na
+    label  b3    = na
+    label  b4    = na
+    label  b5    = na
+
+// ═════════════════════════════════════════════════════════════════════════════
+// STORAGE — `var` means "create once, then keep the value between candles"
+// ═════════════════════════════════════════════════════════════════════════════
+// The last N CLOSED higher-timeframe candles, oldest first. A plain series
+// cannot be used here: request.security repeats the same HTF value on every
+// chart candle, so `[1]` on the chart would not mean "one HTF candle ago".
+var array<float> aO = array.new_float()
+var array<float> aH = array.new_float()
+var array<float> aL = array.new_float()
+var array<float> aC = array.new_float()
+var array<float> aT = array.new_float()
+
+var array<float> swHighs     = array.new_float()   // recent HTF swing highs
+var array<float> swLows      = array.new_float()   // recent HTF swing lows
+var array<Zone>  obZones      = array.new<Zone>()
+var array<Zone>  fvgZones     = array.new<Zone>()
+var array<Gap>   ltfGaps      = array.new<Gap>()
+var array<Plan>  plans        = array.new<Plan>()
+var array<line>  structLines  = array.new_line()
+var array<label> structLabels = array.new_label()
+var array<label> sigLabels    = array.new_label()
+
+// ═════════════════════════════════════════════════════════════════════════════
+// SMALL HELPERS
+// ═════════════════════════════════════════════════════════════════════════════
+
+// Delete a drawing only if it exists, so a missing drawing can never error.
+delLine(line x) =>
+    if not na(x)
+        line.delete(x)
+
+delLabel(label x) =>
+    if not na(x)
+        label.delete(x)
+
+delBox(box x) =>
+    if not na(x)
+        box.delete(x)
+
+// "3702.4" -> "3,702.40". Two decimals plus thousands separators, so prices in
+// labels read the way you would say them out loud.
+fmtP(float p) =>
+    string res = "n/a"
+    if not na(p)
+        string s = str.tostring(p, format.mintick)
+        int dot = nz(str.pos(s, "."), -1)
+        string ip = dot >= 0 ? str.substring(s, 0, dot) : s
+        string fp = dot >= 0 ? str.substring(s, dot) : ".00"
+        bool neg = str.startswith(ip, "-")
+        string digits = neg ? str.substring(ip, 1) : ip
+        int n = str.length(digits)
+        string grouped = ""
+        for i = 0 to n - 1
+            grouped := grouped + str.substring(digits, i, i + 1)
+            int rem = n - 1 - i
+            if rem > 0 and rem % 3 == 0
+                grouped := grouped + ","
+        res := (neg ? "-" : "") + grouped + fp
+    res
+
+// Short number for dollars, lots and R multiples.
+fmt2(float v) => na(v) ? "n/a" : str.tostring(v, "#.##")
+
+// Read the value n CLOSED higher-timeframe candles back. 0 = the most recently
+// closed HTF candle, 1 = the one before it, and so on.
+hAt(array<float> a, int n) =>
+    int idx = array.size(a) - 1 - n
+    float v = na
+    if idx >= 0 and n >= 0
+        v := array.get(a, idx)
+    v
+
+// The closest stored level ABOVE / BELOW a price — "the nearest opposing
+// liquidity", which is where stop orders are most likely to be resting.
+nearestAbove(array<float> a, float px) =>
+    float best = na
+    for i = 0 to array.size(a) - 1
+        float v = array.get(a, i)
+        if not na(v) and v > px and (na(best) or v < best)
+            best := v
+    best
+
+nearestBelow(array<float> a, float px) =>
+    float best = na
+    for i = 0 to array.size(a) - 1
+        float v = array.get(a, i)
+        if not na(v) and v < px and (na(best) or v > best)
+            best := v
+    best
+
+// Is the HTF candle n candles back a swing high? It must be strictly higher
+// than `pivLen` candles on BOTH sides. Equal highs deliberately do not count,
+// which is the same rule TradingView's own pivot function uses.
+isPivHi(int n) =>
+    bool ok = array.size(aH) >= pivLen * 2 + 1 and n >= pivLen
+    float cand = hAt(aH, n)
+    if ok and not na(cand)
+        for i = 1 to pivLen
+            float hiR = hAt(aH, n - i)
+            float hiL = hAt(aH, n + i)
+            if na(hiR) or na(hiL) or hiR >= cand or hiL >= cand
+                ok := false
+    else
+        ok := false
+    ok
+
+isPivLo(int n) =>
+    bool ok = array.size(aL) >= pivLen * 2 + 1 and n >= pivLen
+    float cand = hAt(aL, n)
+    if ok and not na(cand)
+        for i = 1 to pivLen
+            float loR = hAt(aL, n - i)
+            float loL = hAt(aL, n + i)
+            if na(loR) or na(loL) or loR <= cand or loL <= cand
+                ok := false
+    else
+        ok := false
+    ok
+
+// Find the order block candle after a structure break.
+// Walks back one candle at a time from the break candle, remembering the most
+// recent fair value gap it has passed, and stops at the first opposite-close
+// candle that has such a gap in front of it. That is the "last down-close
+// candle before the displacement" rule, with the walk-forward fix: a candle
+// with no gap beyond it is skipped rather than failing the whole setup.
+// Returns: [how many candles back the OB candle is, gap found?, where candle 1
+// of that gap is]. -1 means "nothing found".
+obScan(bool bull, float thresh) =>
+    int found = -1
+    bool hasGap = false
+    int c1 = -1
+    int bestGi = -1
+    for i = 2 to obLookback
+        if found == -1
+            float g = na
+            if bull
+                g := hAt(aL, i - 2) - hAt(aH, i)
+            else
+                g := hAt(aL, i) - hAt(aH, i - 2)
+            if not na(g) and g > 0 and g >= thresh
+                bestGi := i
+            float o = hAt(aO, i)
+            float c = hAt(aC, i)
+            bool opp = false
+            if not na(o) and not na(c)
+                opp := bull ? c < o : c > o
+            if opp and bestGi >= 0
+                found := i
+                hasGap := true
+                c1 := bestGi
+    [found, hasGap, c1]
+
+// Create a zone and all of its drawings in one go.
+mkZone(bool bull, bool isOb, float t, float b, int lt, string info, int dk, color c, int transp) =>
+    float md = (t + b) / 2.0
+    box bx = box.new(lt, t, lt, b, xloc = xloc.bar_time, border_color = color.new(c, math.min(transp + 10, 100)),
+         border_width = 1, bgcolor = color.new(c, transp))
+    line ml = na
+    label lbl = na
+    if isOb and showObMid
+        ml := line.new(lt, md, lt, md, xloc = xloc.bar_time, color = color.new(c, 20),
+             style = line.style_dashed, width = 1)
+    if isOb or showFvgLabel
+        string txt = isOb ? (bull ? "Bull OB" : "Bear OB") : "FVG"
+        lbl := label.new(lt, md, txt, xloc = xloc.bar_time, style = label.style_label_center,
+             color = color.new(c, 15), textcolor = color.rgb(16, 18, 26), size = size.tiny, tooltip = info)
+    Zone.new(bull = bull, isOb = isOb, top = t, bot = b, mid = md, lt = lt, dayKey = dk, col = c,
+         bx = bx, ln = ml, lb = lbl, info = info, hasDraw = true)
+
+// Keep only the newest `maxN` zones; the oldest box is always the first to go.
+pruneZones(array<Zone> zs, int maxN) =>
+    while array.size(zs) > maxN
+        Zone z = array.shift(zs)
+        delBox(z.bx)
+        delLine(z.ln)
+        delLabel(z.lb)
+
+pruneLines(array<line> xs, int maxN) =>
+    while array.size(xs) > maxN
+        delLine(array.shift(xs))
+
+pruneLabels(array<label> xs, int maxN) =>
+    while array.size(xs) > maxN
+        delLabel(array.shift(xs))
+
+// ═════════════════════════════════════════════════════════════════════════════
+// ZONE LIFECYCLE — run on every chart candle, for both order blocks and gaps.
+//   1 LIVE        the box keeps stretching to the right
+//   2 MITIGATED   price touched it for the first time: it stops stretching,
+//                 fades, and is used up (first tap only)
+//   3 INVALIDATED a candle BODY closed beyond the far edge: the level failed
+//   4 EXPIRED     never touched, and the trading day ended
+// Returns how many zones were touched for the first time on this candle, which
+// is what the "order block mitigated" alert fires on.
+// ═════════════════════════════════════════════════════════════════════════════
+zoneStep(array<Zone> zs, int mitTransp, int rightT, int dayNow, float bClose, bool bActive) =>
+    int newlyMit = 0
+    for i = 0 to array.size(zs) - 1
+        Zone z = array.get(zs, i)
+        bool live = not z.mitigated and not z.invalidated and not z.expired
+        if live and z.hasDraw
+            box.set_right(z.bx, rightT)
+            if not na(z.ln)
+                line.set_x2(z.ln, rightT)
+        if not z.mitigated and not z.invalidated
+            if high >= z.bot and low <= z.top
+                z.mitigated := true
+                z.tapBar := bar_index
+                newlyMit += 1
+                z.sinceLow := low
+                z.sinceHigh := high
+                if z.hasDraw
+                    box.set_bgcolor(z.bx, color.new(z.col, mitTransp))
+                    box.set_right(z.bx, rightT)
+        if z.mitigated and not z.invalidated
+            z.sinceLow := na(z.sinceLow) ? low : math.min(z.sinceLow, low)
+            z.sinceHigh := na(z.sinceHigh) ? high : math.max(z.sinceHigh, high)
+        if bActive and not na(bClose) and not z.invalidated
+            float far = z.bull ? z.bot : z.top
+            bool broke = z.bull ? bClose < far : bClose > far
+            if broke
+                z.invalidated := true
+                if z.hasDraw and brokenMode == "Delete"
+                    delBox(z.bx)
+                    delLine(z.ln)
+                    delLabel(z.lb)
+                    z.hasDraw := false
+                if z.hasDraw
+                    box.set_bgcolor(z.bx, color.new(z.col, 100))
+                    box.set_border_color(z.bx, color.new(z.col, 10))
+        bool stale = useExpiry and dayNow > 0 and z.dayKey != dayNow
+        if stale and not z.mitigated and not z.invalidated and not z.expired
+            z.expired := true
+            if z.hasDraw
+                box.set_right(z.bx, rightT)
+    newlyMit
+
+// ═════════════════════════════════════════════════════════════════════════════
+// PLAIN-ENGLISH TOOLTIPS — hover any label on the chart to read these
+// ═════════════════════════════════════════════════════════════════════════════
+structTip(bool bull, string kind, float lvl) =>
+    string dir = bull ? "bullish" : "bearish"
+    string s = ""
+    if kind == "BOS"
+        s := "BOS (" + dir + "): price closed " + (bull ? "above" : "below") + " the last swing " +
+             (bull ? "high" : "low") + " at " + fmtP(lvl) + ", so the " + (bull ? "up" : "down") +
+             "trend continues.\n\nA BOS is a BODY close beyond the swing. A wick through the level " +
+             "would be a liquidity sweep instead, not a break — that is the whole reason this " +
+             "script insists on a body close."
+    else
+        s := "MSS (" + dir + "): price closed " + (bull ? "above" : "below") + " the last " +
+             (bull ? "lower high" : "higher low") + " at " + fmtP(lvl) + ". The trend may be " +
+             "turning " + (bull ? "up" : "down") + ".\n\nAn MSS (market structure shift, also " +
+             "called CHoCH) is the FIRST break against the existing trend, so it is a warning, " +
+             "not a confirmation. The order blocks created by this move are the ones to watch."
+    s
+
+fvgTip(bool bull, float t, float b, float minSz) =>
+    float sz = t - b
+    string s = (bull ? "Bullish" : "Bearish") + " fair value gap on the " + htfTf + " timeframe.\n\n"
+    s += bull ? "Candle 1's high (" + fmtP(b) + ") sits BELOW candle 3's low (" + fmtP(t) +
+         "), so price skipped this range on the way up.\n" : "Candle 1's low (" + fmtP(t) +
+         ") sits ABOVE candle 3's high (" + fmtP(b) + "), so price skipped this range on the way down.\n"
+    s += "Zone: " + fmtP(b) + " to " + fmtP(t) + "   (size $" + fmt2(sz) + ")\n"
+    s += "Minimum size required here: $" + fmt2(minSz) + "  (" + fmt2(gapMult) + " x ATR" +
+         str.tostring(atrLen) + ")\n"
+    s += "50% line: " + fmtP((t + b) / 2.0) + "  — the 'decision line' (consequent encroachment).\n\n"
+    s += "The box stops extending on the first touch. A BODY close beyond the far edge marks it " +
+         "broken. Honest caveat: placebo-controlled tests of gaps against random zones of the " +
+         "same size found no edge, so use this as context, never as a reason on its own."
+    s
+
+obTip(bool bull, float t, float b, float md, string kind, float lvl, bool swept, bool bcase) =>
+    string s = (bull ? "Bull OB" : "Bear OB") + " — the last " + (bull ? "down" : "up") + "-close " +
+         htfTf + " candle before a move that left a fair value gap AND broke structure.\n\n"
+    s += "Zone (wick to wick): " + fmtP(b) + " to " + fmtP(t) + "   (height $" + fmt2(t - b) + ")\n"
+    s += "50% mean threshold: " + fmtP(md) + "   — a common limit-order level: it halves the stop, " +
+         "but price often turns before reaching it.\n"
+    s += "Created: " + kind + " (" + (bull ? "bullish" : "bearish") + ") — a body close through " +
+         fmtP(lvl) + "\n"
+    s += swept ? "+ liquidity sweep: this candle took the previous candle's " + (bull ? "low" : "high") +
+         " before the move, which some traders score as a plus.\n" : "No candle sweep: it did not take " +
+         "the previous candle's " + (bull ? "low" : "high") + ".\n"
+    if bcase
+        s += "Tagged B-case: the opposite-colour candle was not the candle that created the gap, so " +
+             "the two main schools of thought would draw this zone differently.\n"
+    s += "\nHow it is used: FIRST TAP ONLY, one trade per zone. A BODY close beyond " +
+         fmtP(bull ? b : t) + " invalidates it. Untouched by the day's end, it expires."
+    s
+
+// Build and draw one order block. Returns true if a new zone was created.
+tryOb(bool bull, int idx, int c1, int dk, string kind, float lvl) =>
+    bool made = false
+    float obT = hAt(aH, idx)
+    float obB = hAt(aL, idx)
+    int obLt = int(hAt(aT, idx))
+    bool bcase = c1 >= 0 and c1 != idx
+    if obMergeToGap and bcase
+        for k = c1 to idx
+            obT := math.max(obT, nz(hAt(aH, k), obT))
+            obB := math.min(obB, nz(hAt(aL, k), obB))
+    bool dup = false
+    for i = 0 to array.size(obZones) - 1
+        Zone zz = array.get(obZones, i)
+        if zz.lt == obLt and zz.bull == bull
+            dup := true
+    float prevExt = bull ? hAt(aL, idx + 1) : hAt(aH, idx + 1)
+    float ownExt = bull ? hAt(aL, idx) : hAt(aH, idx)
+    bool swept = false
+    if not na(prevExt) and not na(ownExt)
+        swept := bull ? ownExt < prevExt : ownExt > prevExt
+    bool alreadyTapped = false
+    if c1 >= 2
+        for k = 0 to c1 - 2
+            float lo2 = hAt(aL, k)
+            float hi2 = hAt(aH, k)
+            if bull and not na(lo2) and lo2 <= obT
+                alreadyTapped := true
+            if not bull and not na(hi2) and hi2 >= obB
+                alreadyTapped := true
+    if not dup and not alreadyTapped and not na(obT) and not na(obB) and obT > obB
+        string info = obTip(bull, obT, obB, (obT + obB) / 2.0, kind, lvl, swept, bcase)
+        Zone z = mkZone(bull, true, obT, obB, obLt, info, dk, bull ? obBullCol : obBearCol, obTransp)
+        array.push(obZones, z)
+        pruneZones(obZones, maxOb)
+        made := true
+    made
+
+// ═════════════════════════════════════════════════════════════════════════════
+// SESSIONS AND THE TRADING DAY (all in the timezone you chose, default UTC+8)
+// ═════════════════════════════════════════════════════════════════════════════
+bool inLondon = not na(time(timeframe.period, londonSess, tzStr))
+bool inNyAm   = not na(time(timeframe.period, nyAmSess, tzStr))
+bool inRoll   = not na(time(timeframe.period, rollSess, tzStr))
+bool inKzNow  = inLondon or inNyAm
+
+// A "trading day" that starts at 06:00 PHT instead of midnight: shift the
+// clock back by the reset time, then take the calendar date of the result.
+int shiftMs = (resetHour * 60 + resetMin) * 60000
+int shifted = time - shiftMs
+int curDay = year(shifted, tzStr) * 10000 + month(shifted, tzStr) * 100 + dayofmonth(shifted, tzStr)
+
+// The same trading-day number for any timestamp, so a zone born at 05:50 PHT
+// expires at the 06:00 reset instead of getting a whole extra day.
+dayKeyOf(int t) =>
+    int sh = t - shiftMs
+    int k = year(sh, tzStr) * 10000 + month(sh, tzStr) * 100 + dayofmonth(sh, tzStr)
+    k
+
+// ═════════════════════════════════════════════════════════════════════════════
+// HIGHER-TIMEFRAME DATA — the [1] on every field is the non-repainting part:
+// it returns the last CLOSED HTF candle, identical live and in history.
+// ═════════════════════════════════════════════════════════════════════════════
+[hO, hH, hL, hC, hT, hA] = request.security(syminfo.tickerid, htfTf, [open[1], high[1], low[1], close[1], time[1], ta.atr(atrLen)[1]], lookahead = barmerge.lookahead_off)
+
+bool newHtf = not na(hT) and (na(hT[1]) or hT != hT[1])
+int capN = int(math.max(pivLen * 2 + 3, obLookback + 4)) + 5
+
+if newHtf
+    array.push(aO, hO)
+    array.push(aH, hH)
+    array.push(aL, hL)
+    array.push(aC, hC)
+    array.push(aT, float(hT))
+    while array.size(aO) > capN
+        array.shift(aO)
+        array.shift(aH)
+        array.shift(aL)
+        array.shift(aC)
+        array.shift(aT)
+
+// Minimum gap size on the HTF, in dollars.
+float thr = gapMult * nz(hA, 0.0)
+
+// Candidate order block candles, measured back from the newest closed candle.
+[obIdxB, obGapB, obC1B] = obScan(true, thr)
+[obIdxS, obGapS, obC1S] = obScan(false, thr)
+
+// ═════════════════════════════════════════════════════════════════════════════
+// PART 1 · MARKET STRUCTURE, GAPS AND ORDER BLOCKS ON THE HIGHER TIMEFRAME
+// Everything below runs ONCE per closed HTF candle.
+// ═════════════════════════════════════════════════════════════════════════════
+var float swHigh       = na     // last confirmed HTF swing high
+var int   swHighT      = 0      // and the time it happened
+var bool  swHighBroken = false  // already used for a break?
+var float swLow        = na
+var int   swLowT       = 0
+var bool  swLowBroken  = false
+var float prevSwHigh   = na     // the swing before it, to test "lower high"
+var float prevSwLow    = na
+var int   htfTrend     = 0      // 1 = up, -1 = down, 0 = not established yet
+
+bool   bullBreak  = false
+bool   bearBreak  = false
+string breakKind  = ""
+float  breakLvl   = na
+bool   madeBullOb = false
+bool   madeBearOb = false
+
+if newHtf
+    // ── 1a. New swings. A swing is only confirmed pivLen candles after it
+    //        printed, which is exactly why this cannot repaint.
+    if isPivHi(pivLen)
+        prevSwHigh := swHigh
+        swHigh := hAt(aH, pivLen)
+        swHighT := int(hAt(aT, pivLen))
+        swHighBroken := false
+        array.push(swHighs, swHigh)
+        while array.size(swHighs) > 12
+            array.shift(swHighs)
+    if isPivLo(pivLen)
+        prevSwLow := swLow
+        swLow := hAt(aL, pivLen)
+        swLowT := int(hAt(aT, pivLen))
+        swLowBroken := false
+        array.push(swLows, swLow)
+        while array.size(swLows) > 12
+            array.shift(swLows)
+
+    // ── 1b. Breaks. A BODY CLOSE beyond the swing is a break; a wick through
+    //        it is only a liquidity sweep and is deliberately ignored here.
+    float cC = hAt(aC, 0)
+    int   cT = int(hAt(aT, 0))
+    if not na(swHigh) and not swHighBroken and not na(cC) and cC > swHigh
+        bool wasBear = htfTrend == -1 or (htfTrend == 0 and not na(prevSwHigh) and swHigh < prevSwHigh)
+        breakKind := wasBear ? "MSS" : "BOS"
+        breakLvl := swHigh
+        bullBreak := true
+        swHighBroken := true
+        htfTrend := 1
+    if not na(swLow) and not swLowBroken and not na(cC) and cC < swLow
+        bool wasBull = htfTrend == 1 or (htfTrend == 0 and not na(prevSwLow) and swLow > prevSwLow)
+        breakKind := wasBull ? "MSS" : "BOS"
+        breakLvl := swLow
+        bearBreak := true
+        swLowBroken := true
+        htfTrend := -1
+
+    // ── 1c. Draw the break: a thin dotted line at the broken level + a label.
+    if showStruct and (bullBreak or bearBreak)
+        int x1 = bullBreak ? swHighT : swLowT
+        line brkLn = line.new(x1, breakLvl, cT, breakLvl, xloc = xloc.bar_time, color = structCol,
+             style = line.style_dotted, width = 1)
+        label brkLb = label.new(cT, breakLvl, breakKind, xloc = xloc.bar_time,
+             style = bullBreak ? label.style_label_up : label.style_label_down,
+             color = color.new(structCol, 20), textcolor = color.rgb(240, 240, 245), size = size.tiny,
+             tooltip = structTip(bullBreak, breakKind, breakLvl))
+        array.push(structLines, brkLn)
+        array.push(structLabels, brkLb)
+        pruneLines(structLines, maxStruct)
+        pruneLabels(structLabels, maxStruct)
+
+    // ── 1d. Fair value gaps from the newest three candles.
+    //        Bullish: candle 1 high < candle 3 low.  Bearish: the mirror.
+    float c1h = hAt(aH, 2)
+    float c1l = hAt(aL, 2)
+    float c3h = hAt(aH, 0)
+    float c3l = hAt(aL, 0)
+    int   c1t = int(hAt(aT, 2))
+    bool  okg = not na(c1h) and not na(c1l) and not na(c3h) and not na(c3l)
+    if showFvg and okg and c3l > c1h and (c3l - c1h) >= thr
+        Zone zg = mkZone(true, false, c3l, c1h, c1t, fvgTip(true, c3l, c1h, thr), dayKeyOf(c1t), fvgBullCol, fvgTransp)
+        array.push(fvgZones, zg)
+        pruneZones(fvgZones, maxFvg)
+    if showFvg and okg and c1l > c3h and (c1l - c3h) >= thr
+        Zone zh = mkZone(false, false, c1l, c3h, c1t, fvgTip(false, c1l, c3h, thr), dayKeyOf(c1t), fvgBearCol, fvgTransp)
+        array.push(fvgZones, zh)
+        pruneZones(fvgZones, maxFvg)
+
+    // ── 1e. Order blocks. Only created by a break, and only when the move
+    //        away from the candle really did leave a gap (checked in obScan).
+    if bullBreak and showOb and obIdxB >= 2 and obGapB
+        madeBullOb := tryOb(true, obIdxB, obC1B, dayKeyOf(int(hAt(aT, obIdxB))), breakKind, breakLvl)
+    if bearBreak and showOb and obIdxS >= 2 and obGapS
+        madeBearOb := tryOb(false, obIdxS, obC1S, dayKeyOf(int(hAt(aT, obIdxS))), breakKind, breakLvl)
+
+// ═════════════════════════════════════════════════════════════════════════════
+// ZONE BOOKKEEPING — runs on every chart candle for both kinds of box
+// ═════════════════════════════════════════════════════════════════════════════
+bool conf = barstate.isconfirmed
+int  nowT = time_close
+// Which close breaks a zone: the higher-timeframe one (checked once per HTF
+// candle) or your chart's (checked on every closed chart candle).
+bool  useHtfBreak = invalidateOn == "HTF candle close"
+float brkClose  = useHtfBreak ? hC : close
+bool  brkActive = useHtfBreak ? newHtf : conf
+int  mitOb  = zoneStep(obZones,  obMitTransp,  nowT, curDay, brkClose, brkActive)
+int  mitFvg = zoneStep(fvgZones, fvgMitTransp, nowT, curDay, brkClose, brkActive)
+
+// ═════════════════════════════════════════════════════════════════════════════
+// THE TRADE PLAN — the text you see when you hover a BUY or SELL arrow.
+// Gold contract math: 1.00 lot = 100 oz, so $1 of price = $100 per lot.
+// Lots = (equity x risk %) / (stop distance in $ x 100), always rounded DOWN.
+// ═════════════════════════════════════════════════════════════════════════════
+planText(bool isBuy, float entry, float sl, float swing, float tp1, float tp2, float tp3, string why) =>
+    float risk = isBuy ? entry - sl : sl - entry
+    float dollarRisk = acctSize * riskPct / 100.0
+    float lotsRaw = dollarRisk / (risk * 100.0)
+    float lots = math.floor(lotsRaw / lotStep) * lotStep
+    float realRisk = lots * risk * 100.0
+    string s = (isBuy ? "BUY" : "SELL") + " PLAN — a study and backtesting aid, not a recommendation " +
+         "and not a guaranteed trade.\n\n"
+    s += "WHY IT FIRED\n" + why + "\n\n"
+    s += "LEVELS\n"
+    s += "Entry (close of this candle): " + fmtP(entry) + "\n"
+    s += "Stop loss: " + fmtP(sl) + "   — beyond the chart (" + timeframe.period + ") swing at " +
+         fmtP(swing) + " plus a $" + fmt2(slBuffer) + " buffer\n"
+    s += "Risk: $" + fmt2(risk) + " per ounce\n"
+    s += "TP1 (" + fmt2(tp1R) + "R): " + fmtP(tp1) + "\n"
+    s += "TP2 (" + fmt2(tp2R) + "R): " + fmtP(tp2) + "\n"
+    if not na(tp3)
+        float r3 = (isBuy ? tp3 - entry : entry - tp3) / risk
+        s += "TP3 (nearest opposing HTF liquidity): " + fmtP(tp3) + "   = " + fmt2(r3) + "R\n"
+        if r3 < 2.0
+            s += "   Caution: only " + fmt2(r3) + "R of room to the first opposing liquidity. The " +
+                 "course rule asks for at least 2R before taking the trade at all.\n"
+    if na(tp3)
+        s += "TP3: no opposing higher-timeframe swing is sitting beyond price yet.\n"
+    s += "\nPOSITION SIZE\n"
+    s += "Account $" + fmt2(acctSize) + " x " + fmt2(riskPct) + "% = $" + fmt2(dollarRisk) + " of risk\n"
+    s += "Lots = $" + fmt2(dollarRisk) + " / ($" + fmt2(risk) + " x 100) = " + fmt2(lotsRaw) +
+         "  ->  " + fmt2(lots) + " lots (rounded down)\n"
+    if lots < lotStep
+        s += "WARNING: even the minimum " + fmt2(lotStep) + " lot risks $" +
+             fmt2(lotStep * risk * 100.0) + ", which is MORE than " + fmt2(riskPct) +
+             "% of this account. Skip it, or wait for a tighter stop.\n"
+    if lots >= lotStep
+        s += "Real risk at " + fmt2(lots) + " lots: $" + fmt2(realRisk) + "  (" +
+             fmt2(realRisk / acctSize * 100.0) + "% of the account)\n"
+    s += "\nREALITY CHECK\n"
+    s += "Breakeven win rate at " + fmt2(tp2R) + "R is " + fmt2(100.0 / (1.0 + tp2R)) +
+         "% before costs. About $0.21 per ounce of spread plus commission is " +
+         fmt2(0.21 / risk) + "R of this trade, so costs alone move that number against you."
+    s
+
+// Draw the Entry / Stop / Target lines with price labels, ~planBars to the right.
+openPlan(bool isBuy, float entry, float sl, float tp1, float tp2, float tp3) =>
+    int x1 = time
+    int x2 = time + planBars * timeframe.in_seconds() * 1000
+    float tpFar = isBuy ? math.max(tp1, tp2) : math.min(tp1, tp2)
+    float tpEnd = tpFar
+    if not na(tp3)
+        tpEnd := isBuy ? math.max(tpFar, tp3) : math.min(tpFar, tp3)
+    line lnE = line.new(x1, entry, x2, entry, xloc = xloc.bar_time, color = entryLnCol, width = 1)
+    line lnS = line.new(x1, sl, x2, sl, xloc = xloc.bar_time, color = sellCol, width = 1)
+    line lnT1 = line.new(x1, tp1, x2, tp1, xloc = xloc.bar_time, color = buyCol, width = 1,
+         style = line.style_dashed)
+    line lnT2 = line.new(x1, tp2, x2, tp2, xloc = xloc.bar_time, color = buyCol, width = 1)
+    line lnT3 = na
+    label lbT3 = na
+    label lbE = label.new(x2, entry, "Entry " + fmtP(entry), xloc = xloc.bar_time,
+         style = label.style_label_left, color = color.new(entryLnCol, 80), textcolor = entryLnCol,
+         size = size.tiny)
+    label lbS = label.new(x2, sl, "SL " + fmtP(sl), xloc = xloc.bar_time,
+         style = label.style_label_left, color = color.new(sellCol, 70), textcolor = sellCol,
+         size = size.tiny)
+    label lbT1 = label.new(x2, tp1, "TP1 " + fmtP(tp1), xloc = xloc.bar_time,
+         style = label.style_label_left, color = color.new(buyCol, 80), textcolor = buyCol,
+         size = size.tiny)
+    label lbT2 = label.new(x2, tp2, "TP2 " + fmtP(tp2), xloc = xloc.bar_time,
+         style = label.style_label_left, color = color.new(buyCol, 70), textcolor = buyCol,
+         size = size.tiny)
+    if not na(tp3)
+        lnT3 := line.new(x1, tp3, x2, tp3, xloc = xloc.bar_time, color = buyCol, width = 1,
+             style = line.style_dotted)
+        lbT3 := label.new(x2, tp3, "TP3 " + fmtP(tp3), xloc = xloc.bar_time,
+             style = label.style_label_left, color = color.new(buyCol, 85), textcolor = buyCol,
+             size = size.tiny)
+    Plan.new(isBuy = isBuy, entry = entry, sl = sl, tpEnd = tpEnd, live = true, l1 = lnE, l2 = lnS,
+         l3 = lnT1, l4 = lnT2, l5 = lnT3, b1 = lbE, b2 = lbS, b3 = lbT1, b4 = lbT2, b5 = lbT3)
+
+killPlan(Plan p) =>
+    delLine(p.l1)
+    delLine(p.l2)
+    delLine(p.l3)
+    delLine(p.l4)
+    delLine(p.l5)
+    delLabel(p.b1)
+    delLabel(p.b2)
+    delLabel(p.b3)
+    delLabel(p.b4)
+    delLabel(p.b5)
+
+// ═════════════════════════════════════════════════════════════════════════════
+// PART 2 · LOWER-TIMEFRAME ENTRIES (your chart timeframe)
+// ═════════════════════════════════════════════════════════════════════════════
+// 2a. Chart-timeframe structure, using the same body-close rule as the HTF.
+//     ta.pivothigh confirms a swing ltfPiv candles late, which is what keeps
+//     this honest: the swing cannot be re-drawn later.
+float phL = ta.pivothigh(high, ltfPiv, ltfPiv)
+float plL = ta.pivotlow(low, ltfPiv, ltfPiv)
+
+var float lSwH    = na
+var float lSwL    = na
+var float lPrevH  = na
+var float lPrevL  = na
+var bool  lSwHBrk = false
+var bool  lSwLBrk = false
+var int   lTrend  = 0
+
+// Gated on a closed candle: ta.pivothigh looks ltfPiv candles to the RIGHT,
+// and the newest of those is the live candle, whose high can still rise. Taking
+// the pivot only at the close of a candle is what stops the swing moving.
+if conf and not na(phL)
+    lPrevH := lSwH
+    lSwH := phL
+    lSwHBrk := false
+if conf and not na(plL)
+    lPrevL := lSwL
+    lSwL := plL
+    lSwLBrk := false
+
+bool ltfBullMss = false
+bool ltfBearMss = false
+
+// A bullish MSS needs a body close above the last LOWER high, so either the
+// short-term trend was down, or that swing high really was lower than the one
+// before it.
+if conf and not na(lSwH) and not lSwHBrk and close > lSwH
+    bool lowerHigh = lTrend == -1 or (not na(lPrevH) and lSwH < lPrevH)
+    if lowerHigh
+        ltfBullMss := true
+    lSwHBrk := true
+    lTrend := 1
+if conf and not na(lSwL) and not lSwLBrk and close < lSwL
+    bool higherLow = lTrend == 1 or (not na(lPrevL) and lSwL > lPrevL)
+    if higherLow
+        ltfBearMss := true
+    lSwLBrk := true
+    lTrend := -1
+
+// 2b. Chart-timeframe gaps, and the inversion that fires a signal.
+//     A bearish gap closed THROUGH by a bullish body becomes a bullish
+//     inversion gap (IFVG). A wick through it is only a probe and is ignored.
+float ltfAtr = ta.atr(atrLen)
+float lthr = gapMult * nz(ltfAtr, 0.0)
+bool  ltfBullIfvg = false
+bool  ltfBearIfvg = false
+
+if conf
+    for i = 0 to array.size(ltfGaps) - 1
+        Gap g = array.get(ltfGaps, i)
+        if not g.dead
+            if g.bull and close < g.bot
+                g.dead := true
+                ltfBearIfvg := true
+            if not g.bull and close > g.top
+                g.dead := true
+                ltfBullIfvg := true
+    bool newBullGap = high[2] < low[0] and (low[0] - high[2]) >= lthr
+    bool newBearGap = low[2] > high[0] and (low[2] - high[0]) >= lthr
+    if newBullGap
+        array.push(ltfGaps, Gap.new(bull = true, top = low[0], bot = high[2]))
+    if newBearGap
+        array.push(ltfGaps, Gap.new(bull = false, top = low[2], bot = high[0]))
+    while array.size(ltfGaps) > 40
+        array.shift(ltfGaps)
+
+// How many candles ago each confirmation last happened (na until the first one).
+int bsBullIfvg = ta.barssince(ltfBullIfvg)
+int bsBearIfvg = ta.barssince(ltfBearIfvg)
+int bsBullMss  = ta.barssince(ltfBullMss)
+int bsBearMss  = ta.barssince(ltfBearMss)
+
+// 2c. Put the confirmation rules together.
+//     "Any one": either trigger, on this candle.
+//     "Both":    one trigger on this candle and the other inside the window.
+bool buyConf  = false
+bool sellConf = false
+if confirmMode == "Both"
+    buyConf := (not useIfvg or nz(bsBullIfvg, 99999) <= confirmWindow) and
+         (not useMss or nz(bsBullMss, 99999) <= confirmWindow) and
+         ((useIfvg and ltfBullIfvg) or (useMss and ltfBullMss))
+    sellConf := (not useIfvg or nz(bsBearIfvg, 99999) <= confirmWindow) and
+         (not useMss or nz(bsBearMss, 99999) <= confirmWindow) and
+         ((useIfvg and ltfBearIfvg) or (useMss and ltfBearMss))
+if confirmMode == "Any one"
+    buyConf := (useIfvg and ltfBullIfvg) or (useMss and ltfBullMss)
+    sellConf := (useIfvg and ltfBearIfvg) or (useMss and ltfBearMss)
+
+// 2d. Which zone is in play? The newest order block that has just been tapped,
+//     is still valid, and has not already produced a signal.
+int buyIdx  = -1
+int sellIdx = -1
+// Zones are stored oldest first, so the LAST match found is the newest zone.
+for i = 0 to array.size(obZones) - 1
+    Zone z = array.get(obZones, i)
+    bool tapped = z.mitigated and not na(z.tapBar) and (bar_index - z.tapBar) <= confirmWindow
+    bool usable = tapped and not z.invalidated
+    bool fresh = (not oneSignalPerZone) or (not z.signalled)
+    if usable and fresh and z.bull
+        buyIdx := i
+    if usable and fresh and not z.bull
+        sellIdx := i
+
+// 2e. Filters, stop placement and the final signal test.
+bool tfOk        = timeframe.in_seconds() <= sigMaxTfMin * 60
+bool kzOk        = (not useKz) or inKzNow
+bool rollOk      = not inRoll
+bool trendBuyOk  = (not useTrendFilter) or htfTrend == 1
+bool trendSellOk = (not useTrendFilter) or htfTrend == -1
+
+float recentLow  = ta.lowest(low, stopLook)
+float recentHigh = ta.highest(high, stopLook)
+float buySwing   = recentLow
+float sellSwing  = recentHigh
+// Anchor the stop to the deepest point price reached SINCE it tapped the zone,
+// so the stop can never end up above the wick that produced the signal.
+if buyIdx >= 0
+    Zone zq = array.get(obZones, buyIdx)
+    buySwing := math.min(nz(zq.sinceLow, recentLow), recentLow)
+if sellIdx >= 0
+    Zone zr = array.get(obZones, sellIdx)
+    sellSwing := math.max(nz(zr.sinceHigh, recentHigh), recentHigh)
+float buySl      = buySwing - slBuffer
+float sellSl     = sellSwing + slBuffer
+float buyRisk    = close - buySl
+float sellRisk   = sellSl - close
+
+bool buySignal = enableSignals and tfOk and conf and buyConf and buyIdx >= 0 and kzOk and rollOk and
+     trendBuyOk and buyRisk >= math.max(minStop, syminfo.mintick)
+bool sellSignal = enableSignals and tfOk and conf and sellConf and sellIdx >= 0 and kzOk and rollOk and
+     trendSellOk and sellRisk >= math.max(minStop, syminfo.mintick)
+
+if buySignal
+    Zone zb = array.get(obZones, buyIdx)
+    zb.signalled := true
+    string why = "· First tap of an active HTF bullish order block, " + fmtP(zb.bot) + " to " +
+         fmtP(zb.top) + "\n"
+    if nz(bsBullIfvg, 99999) <= confirmWindow
+        why += "· Chart inversion FVG " + (bsBullIfvg == 0 ? "on this candle" :
+             str.tostring(bsBullIfvg) + " candles ago") + "\n"
+    if nz(bsBullMss, 99999) <= confirmWindow
+        why += "· Chart bullish MSS " + (bsBullMss == 0 ? "on this candle" :
+             str.tostring(bsBullMss) + " candles ago") + "\n"
+    if inLondon
+        why += "· London killzone\n"
+    if inNyAm
+        why += "· New York AM killzone\n"
+    if useTrendFilter
+        why += "· HTF trend filter passed: the last structure break was bullish\n"
+    float tp3b = na
+    if useTp3
+        tp3b := nearestAbove(swHighs, close)
+    float tp1b = close + buyRisk * tp1R
+    float tp2b = close + buyRisk * tp2R
+    label sg = label.new(bar_index, low, "BUY", yloc = yloc.belowbar, style = label.style_label_up,
+         color = buyCol, textcolor = color.rgb(8, 10, 16), size = size.small,
+         tooltip = planText(true, close, buySl, buySwing, tp1b, tp2b, tp3b, why))
+    array.push(sigLabels, sg)
+    pruneLabels(sigLabels, 60)
+    if showPlanLines
+        array.push(plans, openPlan(true, close, buySl, tp1b, tp2b, tp3b))
+
+if sellSignal
+    Zone zs = array.get(obZones, sellIdx)
+    zs.signalled := true
+    string why2 = "· First tap of an active HTF bearish order block, " + fmtP(zs.bot) + " to " +
+         fmtP(zs.top) + "\n"
+    if nz(bsBearIfvg, 99999) <= confirmWindow
+        why2 += "· Chart inversion FVG " + (bsBearIfvg == 0 ? "on this candle" :
+             str.tostring(bsBearIfvg) + " candles ago") + "\n"
+    if nz(bsBearMss, 99999) <= confirmWindow
+        why2 += "· Chart bearish MSS " + (bsBearMss == 0 ? "on this candle" :
+             str.tostring(bsBearMss) + " candles ago") + "\n"
+    if inLondon
+        why2 += "· London killzone\n"
+    if inNyAm
+        why2 += "· New York AM killzone\n"
+    if useTrendFilter
+        why2 += "· HTF trend filter passed: the last structure break was bearish\n"
+    float tp3s = na
+    if useTp3
+        tp3s := nearestBelow(swLows, close)
+    float tp1s = close - sellRisk * tp1R
+    float tp2s = close - sellRisk * tp2R
+    label sg2 = label.new(bar_index, high, "SELL", yloc = yloc.abovebar, style = label.style_label_down,
+         color = sellCol, textcolor = color.rgb(255, 255, 255), size = size.small,
+         tooltip = planText(false, close, sellSl, sellSwing, tp1s, tp2s, tp3s, why2))
+    array.push(sigLabels, sg2)
+    pruneLabels(sigLabels, 60)
+    if showPlanLines
+        array.push(plans, openPlan(false, close, sellSl, tp1s, tp2s, tp3s))
+
+// 2f. Clear a trade plan's lines as soon as price reaches the stop or the last
+//     target, so the chart only ever shows trades that are still in play.
+for i = 0 to array.size(plans) - 1
+    Plan p = array.get(plans, i)
+    if p.live
+        bool hitSl = p.isBuy ? low <= p.sl : high >= p.sl
+        bool hitTp = p.isBuy ? high >= p.tpEnd : low <= p.tpEnd
+        if hitSl or hitTp
+            killPlan(p)
+            p.live := false
+while array.size(plans) > maxPlans
+    killPlan(array.shift(plans))
+
+// ═════════════════════════════════════════════════════════════════════════════
+// PART 3 · STATUS TABLE (top-right) — what the script thinks right now
+// ═════════════════════════════════════════════════════════════════════════════
+var table st = table.new(position.top_right, 2, 6, bgcolor = tblBgCol, border_width = 1,
+     frame_color = color.new(tblTxtCol, 70), frame_width = 1)
+
+int activeObs = 0
+for i = 0 to array.size(obZones) - 1
+    Zone za = array.get(obZones, i)
+    if not za.mitigated and not za.invalidated and not za.expired
+        activeObs += 1
+
+int activeFvgs = 0
+for i = 0 to array.size(fvgZones) - 1
+    Zone zf = array.get(fvgZones, i)
+    if not zf.mitigated and not zf.invalidated and not zf.expired
+        activeFvgs += 1
+
+string trendTxt = htfTrend == 1 ? "Bullish" : htfTrend == -1 ? "Bearish" : "Not set yet"
+color  trendClr = htfTrend == 1 ? buyCol : htfTrend == -1 ? sellCol : tblTxtCol
+string sessTxt  = inRoll ? "Rollover (blocked)" : inLondon ? "London KZ" : inNyAm ? "New York AM KZ" : "Outside killzones"
+color  sessClr  = inRoll ? sellCol : inKzNow ? buyCol : tblTxtCol
+bool   tfTooHigh = timeframe.in_seconds() > timeframe.in_seconds(htfTf)
+string sigTxt   = not enableSignals ? "Off (switched off)" : tfOk ? "On" : "Off (chart above " + str.tostring(sigMaxTfMin) + "m)"
+string warnTxt  = tfTooHigh ? "Chart TF > zone TF" : "OK"
+
+if barstate.islast
+    table.cell(st, 0, 0, "XAU ORDER BLOCK", text_color = tblTxtCol, text_size = size.small,
+         text_halign = text.align_left,
+         tooltip = "Higher-timeframe order blocks and gaps, with lower-timeframe entries. Every signal here is a study and backtesting aid, not a recommendation and not a guaranteed trade.")
+    table.cell(st, 1, 0, htfTf + " zones", text_color = tblTxtCol, text_size = size.small,
+         tooltip = "The timeframe the zones are measured on. Change it under 'Higher Timeframe'.")
+    table.cell(st, 0, 1, "HTF trend", text_color = tblTxtCol, text_size = size.small,
+         text_halign = text.align_left,
+         tooltip = "The direction of the LAST higher-timeframe structure break. Bullish after a body close above a swing high, bearish after a body close below a swing low. The 'trade with the HTF trend' filter uses this.")
+    table.cell(st, 1, 1, trendTxt, text_color = trendClr, text_size = size.small)
+    table.cell(st, 0, 2, "Session", text_color = tblTxtCol, text_size = size.small,
+         text_halign = text.align_left,
+         tooltip = "Where we are in the Philippine-Time day. Signals are allowed only inside a killzone when that filter is on, and never inside the rollover hour, when spreads blow out and a wick can fake a zone touch.")
+    table.cell(st, 1, 2, sessTxt, text_color = sessClr, text_size = size.small)
+    table.cell(st, 0, 3, "Active OBs", text_color = tblTxtCol, text_size = size.small,
+         text_halign = text.align_left,
+         tooltip = "Order blocks that are still untouched, unbroken and unexpired — the only ones that can produce a signal. The number in brackets is the untouched fair value gaps.")
+    table.cell(st, 1, 3, str.tostring(activeObs) + "  (" + str.tostring(activeFvgs) + " FVG)",
+         text_color = activeObs > 0 ? tblTxtCol : color.new(tblTxtCol, 50), text_size = size.small)
+    table.cell(st, 0, 4, "Signals", text_color = tblTxtCol, text_size = size.small,
+         text_halign = text.align_left,
+         tooltip = "Entries are a lower-timeframe job, so arrows appear only on charts at or below the limit you set under 'Entry Signals'. Zones are always drawn, whatever this says.")
+    table.cell(st, 1, 4, sigTxt, text_color = tfOk and enableSignals ? buyCol : color.new(tblTxtCol, 40),
+         text_size = size.small)
+    table.cell(st, 0, 5, "Chart check", text_color = tblTxtCol, text_size = size.small,
+         text_halign = text.align_left,
+         tooltip = "A chart timeframe HIGHER than the zone timeframe hides HTF candles behind single chart candles, so some zones cannot be drawn and touches are measured too coarsely. Drop the chart to the zone timeframe or below.")
+    table.cell(st, 1, 5, showHtfInfo ? warnTxt : "—",
+         text_color = tfTooHigh and showHtfInfo ? sellCol : color.new(tblTxtCol, 40), text_size = size.small)
+
+// ═════════════════════════════════════════════════════════════════════════════
+// ALERTS — add these from the chart's alert dialog ("Any alert() function
+// call" is NOT needed; pick the condition by name).
+// ═════════════════════════════════════════════════════════════════════════════
+alertcondition(madeBullOb or madeBearOb, "New HTF order block",
+     "New higher-timeframe order block on {{ticker}}. Study only — check the zone, the session and your risk before doing anything.")
+alertcondition(mitOb > 0, "Order block tapped (mitigated)",
+     "Price has touched a higher-timeframe order block on {{ticker}} for the first time. Watch the lower timeframe for a confirmation.")
+alertcondition(mitFvg > 0, "Fair value gap tapped",
+     "Price has traded back into a higher-timeframe fair value gap on {{ticker}} for the first time.")
+alertcondition(buySignal, "BUY signal",
+     "BUY setup on {{ticker}} ({{interval}}): first tap of an HTF bullish order block plus a chart-timeframe confirmation. A study aid, not a recommendation.")
+alertcondition(sellSignal, "SELL signal",
+     "SELL setup on {{ticker}} ({{interval}}): first tap of an HTF bearish order block plus a chart-timeframe confirmation. A study aid, not a recommendation.")
+
+// Hidden series, so the Data Window, screeners and strategy tests can read the
+// script's state without the chart getting busier.
+plot(buySignal ? 1 : 0, "BUY signal (1/0)", display = display.data_window)
+plot(sellSignal ? 1 : 0, "SELL signal (1/0)", display = display.data_window)
+plot(htfTrend, "HTF trend (1 up / -1 down)", display = display.data_window)
+plot(activeObs, "Active order blocks", display = display.data_window)
