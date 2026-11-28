@@ -395,6 +395,40 @@ for i, l in enumerate(code):
 for name, ln in sorted(undeclared.items(), key=lambda kv: kv[1]):
     problems.append(("UNDECLARED", f"line {ln}: '{name}' is used but never declared"))
 
+# ---------- 14. for loops that run backwards over an empty array ----------
+# RE10045. Pine sets the loop step to -1 automatically when to_num is less than
+# from_num, so `for i = 0 to array.size(x) - 1` on an EMPTY array does not skip
+# the body: it runs it with i = 0 and i = -1, and array.get throws "index 0 is
+# out of bounds, array size is 0" on the very first bar. The loop needs a
+# `if array.size(x) > 0` guard (or a while loop) around it.
+for i, l in enumerate(code):
+    m = re.match(r"^(\s*)for\s+\w+\s*=\s*0\s+to\s+(.+?)\s*-\s*1\s*$", l)
+    if not m:
+        continue
+    base, bound = len(m.group(1)), m.group(2).strip()
+    # only sizes/lengths can be zero at runtime; literals are fine
+    if not re.search(r"(array\.size|str\.length|array\.sum|matrix\.(rows|columns))\s*\(", bound) \
+       and not re.fullmatch(r"[a-zA-Z_]\w*", bound):
+        continue
+    guarded = False
+    for k in range(i - 1, -1, -1):
+        t = code[k].strip()
+        if not t or t.startswith("//"):
+            continue
+        gi = len(code[k]) - len(code[k].lstrip())
+        if gi < base and re.match(r"^if\b", t):
+            # the guard must mention the same bound and test it as non-empty
+            core = bound.split("(")[-1].rstrip(")")
+            if ("> 0" in t or ">= 1" in t or "!= 0" in t) and core in t:
+                guarded = True
+        break
+    if not guarded:
+        problems.append(("RE10045", f"line {i+1}: `for ... to {bound} - 1` runs "
+                                    f"backwards when {bound} is 0 — guard it with "
+                                    f"`if {bound} > 0`. Only the line above the loop "
+                                    f"is inspected, so a guard at the CALL SITE of an "
+                                    f"enclosing function reads as a false positive here."))
+
 # ---------- 13. multi-line function signatures ----------
 # Pine does not continue a function signature across lines: the name, the
 # parameter list and the => must all sit on one line. Wrapping a long signature

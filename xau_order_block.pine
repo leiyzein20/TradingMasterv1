@@ -377,11 +377,12 @@ fmtP(float p) =>
         string digits = neg ? str.substring(ip, 1) : ip
         int n = str.length(digits)
         string grouped = ""
-        for i = 0 to n - 1
-            grouped := grouped + str.substring(digits, i, i + 1)
-            int rem = n - 1 - i
-            if rem > 0 and rem % 3 == 0
-                grouped := grouped + ","
+        if n > 0
+            for i = 0 to n - 1
+                grouped := grouped + str.substring(digits, i, i + 1)
+                int rem = n - 1 - i
+                if rem > 0 and rem % 3 == 0
+                    grouped := grouped + ","
         res := (neg ? "-" : "") + grouped + fp
     res
 
@@ -401,18 +402,20 @@ hAt(array<float> a, int n) =>
 // liquidity", which is where stop orders are most likely to be resting.
 nearestAbove(array<float> a, float px) =>
     float best = na
-    for i = 0 to array.size(a) - 1
-        float v = array.get(a, i)
-        if not na(v) and v > px and (na(best) or v < best)
-            best := v
+    if array.size(a) > 0
+        for i = 0 to array.size(a) - 1
+            float v = array.get(a, i)
+            if not na(v) and v > px and (na(best) or v < best)
+                best := v
     best
 
 nearestBelow(array<float> a, float px) =>
     float best = na
-    for i = 0 to array.size(a) - 1
-        float v = array.get(a, i)
-        if not na(v) and v < px and (na(best) or v > best)
-            best := v
+    if array.size(a) > 0
+        for i = 0 to array.size(a) - 1
+            float v = array.get(a, i)
+            if not na(v) and v < px and (na(best) or v > best)
+                best := v
     best
 
 // Is the HTF candle n candles back a swing high? It must be strictly higher
@@ -522,44 +525,45 @@ pruneLabels(array<label> xs, int maxN) =>
 // ═════════════════════════════════════════════════════════════════════════════
 zoneStep(array<Zone> zs, int mitTransp, int rightT, int dayNow, float bClose, bool bActive) =>
     int newlyMit = 0
-    for i = 0 to array.size(zs) - 1
-        Zone z = array.get(zs, i)
-        bool live = not z.mitigated and not z.invalidated and not z.expired
-        if live and z.hasDraw
-            box.set_right(z.bx, rightT)
-            if not na(z.ln)
-                line.set_x2(z.ln, rightT)
-        if not z.mitigated and not z.invalidated
-            if high >= z.bot and low <= z.top
-                z.mitigated := true
-                z.tapBar := bar_index
-                newlyMit += 1
-                z.sinceLow := low
-                z.sinceHigh := high
-                if z.hasDraw
-                    box.set_bgcolor(z.bx, color.new(z.col, mitTransp))
-                    box.set_right(z.bx, rightT)
-        if z.mitigated and not z.invalidated
-            z.sinceLow := na(z.sinceLow) ? low : math.min(z.sinceLow, low)
-            z.sinceHigh := na(z.sinceHigh) ? high : math.max(z.sinceHigh, high)
-        if bActive and not na(bClose) and not z.invalidated
-            float far = z.bull ? z.bot : z.top
-            bool broke = z.bull ? bClose < far : bClose > far
-            if broke
-                z.invalidated := true
-                if z.hasDraw and brokenMode == "Delete"
-                    delBox(z.bx)
-                    delLine(z.ln)
-                    delLabel(z.lb)
-                    z.hasDraw := false
-                if z.hasDraw
-                    box.set_bgcolor(z.bx, color.new(z.col, 100))
-                    box.set_border_color(z.bx, color.new(z.col, 10))
-        bool stale = useExpiry and dayNow > 0 and z.dayKey != dayNow
-        if stale and not z.mitigated and not z.invalidated and not z.expired
-            z.expired := true
-            if z.hasDraw
+    if array.size(zs) > 0
+        for i = 0 to array.size(zs) - 1
+            Zone z = array.get(zs, i)
+            bool live = not z.mitigated and not z.invalidated and not z.expired
+            if live and z.hasDraw
                 box.set_right(z.bx, rightT)
+                if not na(z.ln)
+                    line.set_x2(z.ln, rightT)
+            if not z.mitigated and not z.invalidated
+                if high >= z.bot and low <= z.top
+                    z.mitigated := true
+                    z.tapBar := bar_index
+                    newlyMit += 1
+                    z.sinceLow := low
+                    z.sinceHigh := high
+                    if z.hasDraw
+                        box.set_bgcolor(z.bx, color.new(z.col, mitTransp))
+                        box.set_right(z.bx, rightT)
+            if z.mitigated and not z.invalidated
+                z.sinceLow := na(z.sinceLow) ? low : math.min(z.sinceLow, low)
+                z.sinceHigh := na(z.sinceHigh) ? high : math.max(z.sinceHigh, high)
+            if bActive and not na(bClose) and not z.invalidated
+                float far = z.bull ? z.bot : z.top
+                bool broke = z.bull ? bClose < far : bClose > far
+                if broke
+                    z.invalidated := true
+                    if z.hasDraw and brokenMode == "Delete"
+                        delBox(z.bx)
+                        delLine(z.ln)
+                        delLabel(z.lb)
+                        z.hasDraw := false
+                    if z.hasDraw
+                        box.set_bgcolor(z.bx, color.new(z.col, 100))
+                        box.set_border_color(z.bx, color.new(z.col, 10))
+            bool stale = useExpiry and dayNow > 0 and z.dayKey != dayNow
+            if stale and not z.mitigated and not z.invalidated and not z.expired
+                z.expired := true
+                if z.hasDraw
+                    box.set_right(z.bx, rightT)
     newlyMit
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -627,10 +631,11 @@ tryOb(bool bull, int idx, int c1, int dk, string kind, float lvl) =>
             obT := math.max(obT, nz(hAt(aH, k), obT))
             obB := math.min(obB, nz(hAt(aL, k), obB))
     bool dup = false
-    for i = 0 to array.size(obZones) - 1
-        Zone zz = array.get(obZones, i)
-        if zz.lt == obLt and zz.bull == bull
-            dup := true
+    if array.size(obZones) > 0
+        for i = 0 to array.size(obZones) - 1
+            Zone zz = array.get(obZones, i)
+            if zz.lt == obLt and zz.bull == bull
+                dup := true
     float prevExt = bull ? hAt(aL, idx + 1) : hAt(aH, idx + 1)
     float ownExt = bull ? hAt(aL, idx) : hAt(aH, idx)
     bool swept = false
@@ -965,15 +970,16 @@ bool  ltfBullIfvg = false
 bool  ltfBearIfvg = false
 
 if conf
-    for i = 0 to array.size(ltfGaps) - 1
-        Gap g = array.get(ltfGaps, i)
-        if not g.dead
-            if g.bull and close < g.bot
-                g.dead := true
-                ltfBearIfvg := true
-            if not g.bull and close > g.top
-                g.dead := true
-                ltfBullIfvg := true
+    if array.size(ltfGaps) > 0
+        for i = 0 to array.size(ltfGaps) - 1
+            Gap g = array.get(ltfGaps, i)
+            if not g.dead
+                if g.bull and close < g.bot
+                    g.dead := true
+                    ltfBearIfvg := true
+                if not g.bull and close > g.top
+                    g.dead := true
+                    ltfBullIfvg := true
     bool newBullGap = high[2] < low[0] and (low[0] - high[2]) >= lthr
     bool newBearGap = low[2] > high[0] and (low[2] - high[0]) >= lthr
     if newBullGap
@@ -1010,15 +1016,16 @@ if confirmMode == "Any one"
 int buyIdx  = -1
 int sellIdx = -1
 // Zones are stored oldest first, so the LAST match found is the newest zone.
-for i = 0 to array.size(obZones) - 1
-    Zone z = array.get(obZones, i)
-    bool tapped = z.mitigated and not na(z.tapBar) and (bar_index - z.tapBar) <= confirmWindow
-    bool usable = tapped and not z.invalidated
-    bool fresh = (not oneSignalPerZone) or (not z.signalled)
-    if usable and fresh and z.bull
-        buyIdx := i
-    if usable and fresh and not z.bull
-        sellIdx := i
+if array.size(obZones) > 0
+    for i = 0 to array.size(obZones) - 1
+        Zone z = array.get(obZones, i)
+        bool tapped = z.mitigated and not na(z.tapBar) and (bar_index - z.tapBar) <= confirmWindow
+        bool usable = tapped and not z.invalidated
+        bool fresh = (not oneSignalPerZone) or (not z.signalled)
+        if usable and fresh and z.bull
+            buyIdx := i
+        if usable and fresh and not z.bull
+            sellIdx := i
 
 // 2e. Filters, stop placement and the final signal test.
 bool tfOk        = timeframe.in_seconds() <= sigMaxTfMin * 60
@@ -1111,14 +1118,15 @@ if sellSignal
 
 // 2f. Clear a trade plan's lines as soon as price reaches the stop or the last
 //     target, so the chart only ever shows trades that are still in play.
-for i = 0 to array.size(plans) - 1
-    Plan p = array.get(plans, i)
-    if p.live
-        bool hitSl = p.isBuy ? low <= p.sl : high >= p.sl
-        bool hitTp = p.isBuy ? high >= p.tpEnd : low <= p.tpEnd
-        if hitSl or hitTp
-            killPlan(p)
-            p.live := false
+if array.size(plans) > 0
+    for i = 0 to array.size(plans) - 1
+        Plan p = array.get(plans, i)
+        if p.live
+            bool hitSl = p.isBuy ? low <= p.sl : high >= p.sl
+            bool hitTp = p.isBuy ? high >= p.tpEnd : low <= p.tpEnd
+            if hitSl or hitTp
+                killPlan(p)
+                p.live := false
 while array.size(plans) > maxPlans
     killPlan(array.shift(plans))
 
@@ -1129,16 +1137,18 @@ var table st = table.new(position.top_right, 2, 6, bgcolor = tblBgCol, border_wi
      frame_color = color.new(tblTxtCol, 70), frame_width = 1)
 
 int activeObs = 0
-for i = 0 to array.size(obZones) - 1
-    Zone za = array.get(obZones, i)
-    if not za.mitigated and not za.invalidated and not za.expired
-        activeObs += 1
+if array.size(obZones) > 0
+    for i = 0 to array.size(obZones) - 1
+        Zone za = array.get(obZones, i)
+        if not za.mitigated and not za.invalidated and not za.expired
+            activeObs += 1
 
 int activeFvgs = 0
-for i = 0 to array.size(fvgZones) - 1
-    Zone zf = array.get(fvgZones, i)
-    if not zf.mitigated and not zf.invalidated and not zf.expired
-        activeFvgs += 1
+if array.size(fvgZones) > 0
+    for i = 0 to array.size(fvgZones) - 1
+        Zone zf = array.get(fvgZones, i)
+        if not zf.mitigated and not zf.invalidated and not zf.expired
+            activeFvgs += 1
 
 string trendTxt = htfTrend == 1 ? "Bullish" : htfTrend == -1 ? "Bearish" : "Not set yet"
 color  trendClr = htfTrend == 1 ? buyCol : htfTrend == -1 ? sellCol : tblTxtCol
