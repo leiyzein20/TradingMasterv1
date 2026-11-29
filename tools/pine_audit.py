@@ -436,6 +436,11 @@ for i, l in enumerate(code):
 for i, l in enumerate(code):
     if "=>" not in l:
         continue
+    # Pine functions can only be declared at column 0 (no nested functions), so
+    # an INDENTED `=>` is a switch arm (`cond => value` or the default `=> value`)
+    # and is not a signature at all.
+    if l[:1] in (" ", "\t"):
+        continue
     if re.match(r"^\w+\s*\([^)]*\)\s*=>\s*$", l.strip()) or re.match(r"^\w+\s*\([^)]*\)\s*=>", l):
         continue
     problems.append(("SIGNATURE", f"line {i+1}: '=>' is not on a complete "

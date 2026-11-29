@@ -1,0 +1,435 @@
+//@version=6
+// ═════════════════════════════════════════════════════════════════════════════
+// XAU OB ASSISTANT — order blocks, fair value gaps and structure for XAUUSD
+// Build: MILESTONE 1 of 9 — skeleton (settings, timeframe map, sessions,
+//        trading day, news block, dashboard). No zones or signals yet.
+//
+// DISCLAIMER
+//   Educational tool. There is no peer-reviewed evidence that order blocks or
+//   fair value gaps beat randomly chosen zones. This indicator is a framework
+//   to forward-test with small size or on a demo account. It is not financial
+//   advice and not a guaranteed edge. Gold can move $10+ in seconds around
+//   news; always use a stop loss.
+//
+// HOW THE FILE IS LAID OUT (each step is added in its own milestone)
+//   Step 0  settings                                     (milestone 1)
+//   Step 1  which timeframes to use for this chart       (milestone 1)
+//   Step 2  sessions, rollover, news, gold trading day   (milestone 1)
+//   Step 3  swings and structure: BOS / CHoCH / MSS      (milestone 2)
+//   Step 4  fair value gaps                              (milestone 3)
+//   Step 5  order blocks                                 (milestone 4)
+//   Step 6  zone life: tapped / invalidated / expired    (milestone 5)
+//   Step 7  higher-timeframe engine + POIs + bias        (milestone 6)
+//   Step 8  liquidity levels and the zone score          (milestone 7)
+//   Step 9  1m / 5m entry engine                         (milestone 8)
+//   Step 10 dashboard, stats and alerts                  (milestones 1 + 9)
+//
+// TIME ZONES USED
+//   New York ("America/New_York") for killzones, rollover and the trading day,
+//   because those are defined in New York time — daylight saving is then
+//   automatic. Manila ("Asia/Manila", UTC+8, no DST) for everything you read.
+// ═════════════════════════════════════════════════════════════════════════════
+
+indicator("XAU OB Assistant", overlay = true,
+     max_boxes_count = 500, max_lines_count = 500, max_labels_count = 500)
+
+// ═════════════════════════════════════════════════════════════════════════════
+// STEP 0 · SETTINGS
+// Beginners only need group 1. Every setting has a tooltip (the ⓘ icon).
+// ═════════════════════════════════════════════════════════════════════════════
+string NY  = "America/New_York"
+string PHT = "Asia/Manila"
+
+string G1 = "1 · Quick settings"
+string G2 = "2 · Zones"
+string G3 = "3 · Structure"
+string G4 = "4 · Entries"
+string G5 = "5 · Filters"
+string G6 = "6 · Style"
+string G7 = "7 · Debug"
+
+// ── 1 · Quick settings ──────────────────────────────────────────────────────
+float equity = input.float(1000.0, "Account equity ($)", minval = 1.0, step = 100.0, group = G1, inline = "q1",
+     tooltip = "Your account balance in US dollars. Used only to work out the lot size shown with each signal. This indicator never places orders.")
+float riskPct = input.float(0.5, "Risk per trade (%)", minval = 0.01, maxval = 10.0, step = 0.1, group = G1, inline = "q2",
+     tooltip = "How much of the account you are willing to lose if the stop is hit. 0.5% of $1,000 is $5. Note: the smallest gold position (0.01 lot) loses $1 for every $1 of stop, so with a $1,000 account a stop wider than $5 is already more than 0.5%.")
+bool showSignals = input.bool(true, "Show BUY / SELL signals", group = G1, inline = "q3",
+     tooltip = "Arrows only ever appear on the 1-minute and 5-minute charts. On 15 minutes and above the indicator is a planning map only.")
+bool showDash = input.bool(true, "Show dashboard", group = G1, inline = "q4",
+     tooltip = "The small table in the top-right corner. It repeats every important number, so you never depend on hovering a label (hover may not work in the phone app).")
+bool showStats = input.bool(false, "Show stats row", group = G1, inline = "q5",
+     tooltip = "Adds a row with signals, TP1 hits, stop hits, win % and average R for the bars loaded on the chart. Off by default to keep the table small on a phone.")
+bool learningMode = input.bool(false, "Learning mode (show every zone)", group = G1, inline = "q6",
+     tooltip = "Normally only zones that pass the quality score are drawn. Learning mode draws all of them, with the low-scoring ones almost transparent, so you can see what was filtered out and why.")
+string news1 = input.string("", "News time 1 (Manila, e.g. 21:30)", group = G1, inline = "q7",
+     tooltip = "Type the time of today's high-impact news in Manila time, like 21:30 (US jobs/CPI in winter). Signals are blocked for the buffer below on both sides. Leave blank for no news. The block repeats at this clock time on every day shown on the chart, so clear it when the news has passed.")
+string news2 = input.string("", "News time 2 (Manila, e.g. 23:00)", group = G1, inline = "q8",
+     tooltip = "A second news time, same rules as News time 1. Leave blank if there is only one.")
+int newsBuffer = input.int(30, "News buffer (minutes)", minval = 0, maxval = 180, group = G1, inline = "q9",
+     tooltip = "How many minutes before AND after each news time signals are blocked. 30 means a one-hour quiet window. Spreads on gold can widen sharply around news, and the first move is often reversed.")
+
+// ── 2 · Zones ───────────────────────────────────────────────────────────────
+string mapMode = input.string("Auto", "Zone timeframe", options = ["Auto", "Manual"], group = G2, inline = "z1",
+     tooltip = "Auto picks the zone timeframe from your chart: 1m, 5m and 15m charts use 15-minute zones; 1H uses 1H; 2H uses 2H; 3H uses 3H; 4H uses 4H; 1D uses 1D. Choose Manual to force the timeframe on the right.")
+string manualTf = input.timeframe("15", "", group = G2, inline = "z1",
+     tooltip = "Auto picks the zone timeframe from your chart: 1m, 5m and 15m charts use 15-minute zones; 1H uses 1H; 2H uses 2H; 3H uses 3H; 4H uses 4H; 1D uses 1D. In Manual mode this timeframe is used instead. It must not be LOWER than your chart's timeframe.")
+int minZoneScore = input.int(3, "Minimum zone score (0–6)", minval = 0, maxval = 6, group = G2, inline = "z2",
+     tooltip = "Each zone gets up to 6 points (sweeps, trend agreement, discount/premium, freshness, key-level confluence) minus penalties. Only zones with at least this many points are drawn. 3 is a sensible start; do not tune it until you have 30+ forward-tested signals.")
+int maxZonesSide = input.int(3, "Max zones per side", minval = 1, maxval = 10, group = G2, inline = "z3",
+     tooltip = "At most this many buy zones and this many sell zones are shown at once, nearest to price first. Fewer boxes = a cleaner chart.")
+int zoneLifeDays = input.int(1, "Zone life (trading days)", minval = 1, maxval = 10, group = G2, inline = "z4",
+     tooltip = "An untouched zone stops extending at the end of this many gold trading days. Gold's day ends at 17:00 New York (06:00 Manila in winter, 05:00 in summer).")
+int poiLifeDays = input.int(5, "HTF POI life (trading days)", minval = 1, maxval = 30, group = G2, inline = "z5",
+     tooltip = "The same idea for the higher-timeframe outlines (1H / 4H points of interest), which stay relevant for longer.")
+bool showFvg = input.bool(true, "Show fair value gaps (pink)", group = G2, inline = "z6",
+     tooltip = "Pink boxes mark 3-candle price gaps left by a fast move. Here they are used as proof the move was strong, not as entries by themselves.")
+bool showMt = input.bool(true, "Show middle (MT) line", group = G2, inline = "z7",
+     tooltip = "A dotted line through the middle of each order block, called the mean threshold. Some traders use it as a deeper entry level.")
+bool showPoi = input.bool(true, "Show HTF POIs (dashed outlines)", group = G2, inline = "z8",
+     tooltip = "Thin dashed outlines for the higher-timeframe zones (for example 1H and 4H on a 15-minute map). Only the 2 nearest to price on each side are drawn, behind the filled boxes.")
+bool keepBroken = input.bool(false, "Keep invalidated zones as dotted outlines", group = G2, inline = "z9",
+     tooltip = "When a candle BODY closes beyond a zone's far edge, the zone failed and is normally deleted. Turn this on to keep a dotted outline so you can study failures.")
+
+// ── 3 · Structure ───────────────────────────────────────────────────────────
+bool showStruct = input.bool(true, "Show BOS / CHoCH / MSS", group = G3, inline = "st1",
+     tooltip = "BOS = break of structure (trend continues). CHoCH = change of character (first break against the trend). MSS = a CHoCH made with a strong move that left a gap. Each one needs a candle BODY close beyond the swing; a wick through it is only a liquidity sweep.")
+int maxStructLabels = input.int(6, "Max structure labels", minval = 1, maxval = 30, group = G3, inline = "st2",
+     tooltip = "Only the most recent structure labels are kept, so the chart stays readable.")
+
+// ── 4 · Entries ─────────────────────────────────────────────────────────────
+int signalWindow = input.int(4, "Signal window (zone candles)", minval = 1, maxval = 20, group = G4, inline = "e1",
+     tooltip = "After price first touches a 15-minute order block, a 1m/5m confirmation must appear within this many 15-minute candles. 4 = one hour. After that the zone is used up.")
+string stopMode = input.string("Entry swing", "Stop mode", options = ["Entry swing", "OB distal"], group = G4, inline = "e2",
+     tooltip = "Entry swing (default): the stop goes below the lowest low since the zone was touched (above the highest high for sells). OB distal: the stop goes beyond the far edge of the order block — wider, so smaller lot size.")
+float stopBuffer = input.float(0.40, "Stop buffer ($)", minval = 0.0, step = 0.05, group = G4, inline = "e3",
+     tooltip = "Extra room beyond the swing, in dollars of gold price. Chart data does not include your broker's spread, so this covers roughly two typical spreads. Measured in dollars, never 'pips', because brokers disagree on what a gold pip is.")
+float minStop = input.float(1.50, "Minimum stop ($)", minval = 0.1, step = 0.1, group = G4, inline = "e4",
+     tooltip = "If the stop would be tighter than this, it is widened to this distance. Very tight gold stops are mostly spread and get hit by noise.")
+string minGrade = input.string("A", "Minimum grade for an arrow", options = ["A", "B"], group = G4, inline = "e5",
+     tooltip = "Grade A = score 6 or more out of 8. Grade B = 4 or 5. Only A-grade signals get arrows by default.")
+bool showBDots = input.bool(false, "Show B-grade as small grey dots", group = G4, inline = "e6",
+     tooltip = "Marks B-grade setups with a small grey dot instead of an arrow, so you can study them without being tempted to trade them.")
+bool tp2On = input.bool(true, "Show TP2 (first opposing liquidity)", group = G4, inline = "e7",
+     tooltip = "TP1 is always 2R. TP2 is the first opposing liquidity level (prior-day high/low, Asian range, session high/low, unswept swing), shown only when it lies beyond TP1.")
+
+// ── 5 · Filters ─────────────────────────────────────────────────────────────
+string londonKz = input.session("0200-0500", "London killzone (New York time)", group = G5, inline = "f1",
+     tooltip = "Entered in NEW YORK time on purpose: daylight saving is then handled automatically. 02:00–05:00 New York is 15:00–18:00 Manila in winter and 14:00–17:00 from 14 March 2027. The dashboard always shows today's Manila times.")
+string nyAmKz = input.session("0700-1000", "NY AM killzone (New York time)", group = G5, inline = "f2",
+     tooltip = "New York morning killzone in NEW YORK time. 07:00–10:00 New York is 20:00–23:00 Manila in winter and 19:00–22:00 in summer. Sources quote 07:00–09:00, 07:00–10:00 or 08:30–11:00; 07:00–10:00 is the default here.")
+bool blockRollover = input.bool(true, "Block rollover hour (17:00–18:00 NY)", group = G5, inline = "f3",
+     tooltip = "Gold's daily break and broker rollover: spreads widen enormously, so no signals here. 06:00–07:00 Manila in winter, 05:00–06:00 in summer.")
+bool useDxy = input.bool(false, "DXY filter", group = G5, inline = "f4",
+     tooltip = "Optional, off by default. Adds a point when the US Dollar Index 1H trend points the opposite way to the gold trade (gold and the dollar often move against each other). The symbol is on the right.")
+string dxySym = input.symbol("TVC:DXY", "", group = G5, inline = "f4",
+     tooltip = "Optional, off by default. Adds a point when the US Dollar Index 1H trend points the opposite way to the gold trade (gold and the dollar often move against each other). Change the symbol if your data plan uses a different DXY feed.")
+
+// ── 6 · Style ───────────────────────────────────────────────────────────────
+color bullObFill = input.color(color.new(color.gray, 85), "Bullish OB fill", group = G6, inline = "s1",
+     tooltip = "Fill and border of buy-side order blocks. Grey fill with a green border by default.")
+color bullObLine = input.color(color.new(color.green, 60), "border", group = G6, inline = "s1",
+     tooltip = "Fill and border of buy-side order blocks. Grey fill with a green border by default.")
+color bearObFill = input.color(color.new(color.gray, 85), "Bearish OB fill", group = G6, inline = "s2",
+     tooltip = "Fill and border of sell-side order blocks. Grey fill with a red border by default.")
+color bearObLine = input.color(color.new(color.red, 60), "border", group = G6, inline = "s2",
+     tooltip = "Fill and border of sell-side order blocks. Grey fill with a red border by default.")
+color fvgFill = input.color(color.new(#FF69B4, 85), "FVG fill", group = G6, inline = "s3",
+     tooltip = "Fill and border of fair value gaps. Pink by default.")
+color fvgLine = input.color(color.new(#FF69B4, 70), "border", group = G6, inline = "s3",
+     tooltip = "Fill and border of fair value gaps. Pink by default.")
+int fadedTransp = input.int(93, "Faded fill transparency (tapped / expired)", minval = 0, maxval = 100, group = G6, inline = "s4",
+     tooltip = "A zone that has been touched or has expired keeps its colours but fades to this transparency. 100 = invisible.")
+color poiLine = input.color(color.new(color.gray, 40), "HTF POI outline", group = G6, inline = "s5",
+     tooltip = "Colour of the dashed higher-timeframe outlines (no fill).")
+color structBullCol = input.color(color.new(color.green, 30), "Structure: bullish", group = G6, inline = "s6",
+     tooltip = "Colours of the BOS / CHoCH / MSS lines and labels.")
+color structBearCol = input.color(color.new(color.red, 30), "bearish", group = G6, inline = "s6",
+     tooltip = "Colours of the BOS / CHoCH / MSS lines and labels.")
+color buyCol = input.color(color.green, "BUY", group = G6, inline = "s7",
+     tooltip = "Colours of the BUY and SELL labels.")
+color sellCol = input.color(color.red, "SELL", group = G6, inline = "s7",
+     tooltip = "Colours of the BUY and SELL labels.")
+color entryCol = input.color(color.white, "Entry", group = G6, inline = "s8",
+     tooltip = "Colours of the Entry, Stop loss and Take-profit lines drawn with each signal.")
+color slCol = input.color(color.red, "SL", group = G6, inline = "s8",
+     tooltip = "Colours of the Entry, Stop loss and Take-profit lines drawn with each signal.")
+color tpCol = input.color(color.green, "TP", group = G6, inline = "s8",
+     tooltip = "Colours of the Entry, Stop loss and Take-profit lines drawn with each signal.")
+color keyLvlCol = input.color(color.new(color.silver, 30), "Key levels (PDH/PDL, Asian)", group = G6, inline = "s9",
+     tooltip = "Colour of the short dotted prior-day and Asian-range lines.")
+color dashBg = input.color(color.new(#131722, 5), "Dashboard background", group = G6, inline = "s10",
+     tooltip = "Background and text colours of the dashboard.")
+color dashText = input.color(color.rgb(220, 222, 230), "text", group = G6, inline = "s10",
+     tooltip = "Background and text colours of the dashboard.")
+
+// ── 7 · Debug ───────────────────────────────────────────────────────────────
+bool debugMode = input.bool(false, "Debug mode", group = G7, inline = "d1",
+     tooltip = "For testing. Tints the background (blue = London killzone, purple = NY AM killzone, orange = rollover, red = news block, yellow = first candle of a new gold trading day) and writes events to the Pine Logs panel. Later milestones add swing markers and raw numbers.")
+
+// ═════════════════════════════════════════════════════════════════════════════
+// SMALL HELPERS
+// ═════════════════════════════════════════════════════════════════════════════
+
+// 7 -> "07", 21 -> "21"
+pad2(int v) => v < 10 ? "0" + str.tostring(v) : str.tostring(v)
+
+// The clock time of a timestamp in a given time zone, as "HH:MM".
+clockOf(int t, string tz) => pad2(hour(t, tz)) + ":" + pad2(minute(t, tz))
+
+// Minutes after midnight -> "HH:MM". Wraps past midnight.
+clockMin(int m) =>
+    int mm = ((m % 1440) + 1440) % 1440
+    pad2(int(mm / 60)) + ":" + pad2(mm % 60)
+
+// A timeframe string as a person would say it: "15" -> "15m", "240" -> "4H".
+tfName(string tf) =>
+    string res = "—"
+    if str.length(tf) > 0
+        int s = timeframe.in_seconds(tf)
+        res := s < 60 ? str.tostring(s) + "s" : s < 3600 ? str.tostring(int(s / 60)) + "m" :
+             s < 86400 ? str.tostring(int(s / 3600)) + "H" : s < 604800 ? str.tostring(int(s / 86400)) + "D" :
+             str.tostring(int(s / 604800)) + "W"
+    res
+
+// "0200-0500" -> [120, 300] minutes after midnight. [-1, -1] if unreadable.
+sessMins(string s) =>
+    int a = -1
+    int b = -1
+    if str.length(s) >= 9
+        float h1 = str.tonumber(str.substring(s, 0, 2))
+        float m1 = str.tonumber(str.substring(s, 2, 4))
+        float h2 = str.tonumber(str.substring(s, 5, 7))
+        float m2 = str.tonumber(str.substring(s, 7, 9))
+        if not na(h1) and not na(m1) and not na(h2) and not na(m2)
+            a := int(h1) * 60 + int(m1)
+            b := int(h2) * 60 + int(m2)
+    [a, b]
+
+// A New York clock time (minutes after midnight, today's New York date) shown
+// as the matching Manila clock time. This is how the dashboard can say
+// "15:00 PHT" in winter and "14:00 PHT" in summer without any manual change.
+nyToPht(int m) =>
+    string res = "—"
+    if m >= 0
+        int ts = timestamp(NY, year(time, NY), month(time, NY), dayofmonth(time, NY), int(m / 60), m % 60, 0)
+        res := clockOf(ts, PHT)
+    res
+
+// "21:30" (also "2130" or "21.30") -> 1290 minutes after midnight.
+// Returns -1 for a blank or unreadable entry.
+// NOTE: the spec suggested input.session for news times. A session input needs
+// a start-end range and cannot be blank, so a plain text box is used instead —
+// it is certain to compile and it can be left empty.
+parseHHMM(string s) =>
+    int res = -1
+    string t = str.replace_all(str.trim(s), ".", ":")
+    if str.length(t) == 4 and not str.contains(t, ":")
+        t := str.substring(t, 0, 2) + ":" + str.substring(t, 2)
+    if str.length(t) > 0
+        array<string> parts = str.split(t, ":")
+        if array.size(parts) == 2
+            float h = str.tonumber(array.get(parts, 0))
+            float m = str.tonumber(array.get(parts, 1))
+            if not na(h) and not na(m)
+                bool whole = h == math.floor(h) and m == math.floor(m)
+                if whole and h >= 0 and h <= 23 and m >= 0 and m <= 59
+                    res := int(h) * 60 + int(m)
+    res
+
+// Distance between two clock times in minutes, going round midnight
+// (23:50 and 00:10 are 20 minutes apart).
+minutesApart(int a, int b) =>
+    int d = math.abs(a - b)
+    math.min(d, 1440 - d)
+
+// Gold's trading day starts at 17:00 New York. Adding 7 hours turns 17:00 into
+// midnight, so the New York calendar date of (time + 7h) names the trading day.
+// Used below as a cross-check, and later to count zone life in trading days.
+tdKey(int t) =>
+    int sh = t + 7 * 3600000
+    year(sh, NY) * 10000 + month(sh, NY) * 100 + dayofmonth(sh, NY)
+
+// ═════════════════════════════════════════════════════════════════════════════
+// STEP 1 · WHICH TIMEFRAMES TO USE FOR THIS CHART
+//
+//   Chart TF   Zone TF   HTF POI outlines   Bias shown   Signals
+//   1m         15m       1H, 4H             4H, 1H       ON (1m)
+//   5m         15m       1H, 4H             4H, 1H       ON (5m)
+//   15m        15m       1H, 4H             4H, 1H       OFF (planning map)
+//   1H         1H        4H, 1D             1D, 4H       OFF
+//   2H         2H        4H, 1D             1D, 4H       OFF
+//   3H         3H        1D                 1D           OFF
+//   4H         4H        1D                 1D           OFF
+//   1D         1D        —                  1D           OFF
+//
+// Charts that are not in this list are rounded UP to the next row (a 30m chart
+// uses 1H zones), so the zone timeframe is never lower than the chart.
+// ═════════════════════════════════════════════════════════════════════════════
+int chartSec = timeframe.in_seconds()
+
+string autoZoneTf = switch
+    chartSec <= 900   => "15"
+    chartSec <= 3600  => "60"
+    chartSec <= 7200  => "120"
+    chartSec <= 10800 => "180"
+    chartSec <= 14400 => "240"
+    => "D"
+
+string zoneTf = mapMode == "Auto" ? autoZoneTf : manualTf
+int    zoneSec = timeframe.in_seconds(zoneTf)
+
+// The POI outlines and the bias timeframes depend only on the zone timeframe.
+// Written as plain choices between fixed strings so TradingView treats them as
+// "simple" values — request.security() needs that in milestone 6.
+// An empty string means "none". It must never be passed to request.security(),
+// because an empty timeframe there means "the chart's own timeframe".
+string poiTf1  = zoneSec <= 900 ? "60"  : zoneSec <= 7200 ? "240" : zoneSec <= 14400 ? "D" : ""
+string poiTf2  = zoneSec <= 900 ? "240" : zoneSec <= 7200 ? "D"   : ""
+string biasTf1 = zoneSec <= 900 ? "240" : "D"
+string biasTf2 = zoneSec <= 900 ? "60"  : zoneSec <= 7200 ? "240" : ""
+
+// Signals belong on the 1-minute and 5-minute charts only.
+bool entryChart = chartSec == 60 or chartSec == 300
+bool signalsOn  = showSignals and entryChart
+
+// A zone timeframe below the chart timeframe cannot be drawn correctly: one
+// chart candle would hide several zone candles. Stop with a clear message.
+if zoneSec < chartSec
+    runtime.error("XAU OB Assistant: the zone timeframe (" + tfName(zoneTf) + ") is lower than your chart (" +
+         tfName(timeframe.period) + "). Use a 1D or lower chart, or set '2 · Zones → Zone timeframe' to Auto.")
+
+// ═════════════════════════════════════════════════════════════════════════════
+// STEP 2 · SESSIONS, ROLLOVER, NEWS AND THE GOLD TRADING DAY
+// ═════════════════════════════════════════════════════════════════════════════
+
+// Killzones and rollover are read in New York time, so DST is automatic.
+bool inLondon   = not na(time(timeframe.period, londonKz, NY))
+bool inNyAm     = not na(time(timeframe.period, nyAmKz, NY))
+bool inKz       = inLondon or inNyAm
+bool inRollover = not na(time(timeframe.period, "1700-1800", NY))
+bool rollBlock  = blockRollover and inRollover
+
+// News block: a candle is blocked when its open OR its close is within the
+// buffer of a news time (Manila clock), so the candle a signal would print on
+// is always covered.
+int  news1Min    = parseHHMM(news1)
+int  news2Min    = parseHHMM(news2)
+bool news1Bad    = str.length(str.trim(news1)) > 0 and news1Min < 0
+bool news2Bad    = str.length(str.trim(news2)) > 0 and news2Min < 0
+int  barOpenMin  = hour(time, PHT) * 60 + minute(time, PHT)
+int  barCloseMin = hour(time_close, PHT) * 60 + minute(time_close, PHT)
+
+newsHit(int nm) =>
+    nm >= 0 and (minutesApart(barOpenMin, nm) <= newsBuffer or minutesApart(barCloseMin, nm) <= newsBuffer)
+
+bool news1Hit  = newsHit(news1Min)
+bool news2Hit  = newsHit(news2Min)
+bool newsBlock = news1Hit or news2Hit
+
+// The gold trading day. TradingView's own daily session for spot gold starts
+// at 17:00 New York (06:00 Manila in winter), so timeframe.change("1D") fires
+// on the first candle of each new trading day.
+//
+// ALTERNATIVE (if your feed's daily candle does NOT start at 17:00 New York):
+//     bool isNewDay = bar_index > 0 and tdKey(time) != tdKey(time[1])
+// The spec's suggested fallback, `hour(time, NY) == 17 and hour(time[1], NY)
+// != 17`, would never fire on most gold feeds: the market is CLOSED from
+// 17:00 to 18:00 New York, so no candle ever opens at hour 17. tdKey() works
+// because it compares trading-day names, so it does not need a 17:00 candle.
+bool isNewDay   = timeframe.change("1D")
+int  tdNow      = tdKey(time)
+int  tdPrev     = tdKey(time[1])
+bool newDayAlt  = bar_index > 0 and tdNow != tdPrev
+
+// ═════════════════════════════════════════════════════════════════════════════
+// DEBUG · background tint and log lines (only when Debug mode is on)
+// ═════════════════════════════════════════════════════════════════════════════
+color dbgBg = na
+if debugMode
+    dbgBg := isNewDay ? color.new(color.yellow, 55) : newsBlock ? color.new(color.red, 80) :
+         inRollover ? color.new(color.orange, 80) : inLondon ? color.new(color.blue, 88) :
+         inNyAm ? color.new(color.purple, 88) : na
+bgcolor(dbgBg, title = "Debug: sessions and trading day")
+
+if debugMode and barstate.isconfirmed and isNewDay
+    log.info("New gold trading day: first candle at " + clockOf(time, PHT) + " Manila (" + clockOf(time, NY) + " New York)")
+if debugMode and barstate.isconfirmed and isNewDay != newDayAlt
+    log.warning("Trading-day check disagrees at " + clockOf(time, PHT) + " Manila: the feed's daily candle " +
+         (isNewDay ? "starts here" : "does not start here") + ", but the 17:00 New York rule says " +
+         (newDayAlt ? "a new day starts here." : "it does not.") + " See the ALTERNATIVE comment in Step 2.")
+
+// ═════════════════════════════════════════════════════════════════════════════
+// STEPS 3–9 are added in milestones 2–8.
+// ═════════════════════════════════════════════════════════════════════════════
+
+// ═════════════════════════════════════════════════════════════════════════════
+// STEP 10 · DASHBOARD (top-right). Readable on a phone: six short rows.
+// ═════════════════════════════════════════════════════════════════════════════
+// Killzone start/end as minutes after midnight, New York time.
+[lonS, lonE] = sessMins(londonKz)
+[nyS, nyE]   = sessMins(nyAmKz)
+
+var table dash = na
+if showDash and na(dash)
+    dash := table.new(position.top_right, 2, showStats ? 7 : 6, bgcolor = dashBg, border_width = 1,
+         border_color = color.new(dashText, 85), frame_color = color.new(dashText, 70), frame_width = 1)
+
+dashRow(table t, int row, string k, string v, color vCol, string tip) =>
+    table.cell(t, 0, row, k, text_color = dashText, text_size = size.small, text_halign = text.align_left,
+         bgcolor = dashBg, tooltip = tip)
+    table.cell(t, 1, row, v, text_color = vCol, text_size = size.small, text_halign = text.align_left,
+         bgcolor = dashBg, tooltip = tip)
+
+if showDash and barstate.islast
+    // Killzone row: Manila times are worked out from New York times every day.
+    int nyNow = hour(time, NY) * 60 + minute(time, NY)
+    string kzText = "OFF"
+    color  kzCol  = color.new(dashText, 30)
+    if rollBlock
+        kzText := "ROLLOVER — no trades until " + nyToPht(18 * 60) + " PHT"
+        kzCol := color.orange
+    else if inLondon
+        kzText := "LONDON ON (ends " + nyToPht(lonE) + " PHT)"
+        kzCol := color.lime
+    else if inNyAm
+        kzText := "NY AM ON (ends " + nyToPht(nyE) + " PHT)"
+        kzCol := color.lime
+    else
+        bool londonNext = nyNow < lonS or nyNow >= nyE
+        kzText := "OFF — next: " + (londonNext ? "London " + nyToPht(lonS) : "NY AM " + nyToPht(nyS)) + " PHT"
+    string kzTip = "Killzones are set in New York time, so daylight saving is automatic. Today in Manila: London " +
+         nyToPht(lonS) + "–" + nyToPht(lonE) + ", New York AM " + nyToPht(nyS) + "–" + nyToPht(nyE) +
+         ". Rollover (no trades): " + nyToPht(17 * 60) + "–" + nyToPht(18 * 60) + "."
+
+    // News row.
+    string newsText = "Clear"
+    color  newsCol  = color.new(dashText, 30)
+    if news1Bad or news2Bad
+        newsText := "⚠ Can't read a news time — type it like 21:30"
+        newsCol := color.orange
+    else if newsBlock
+        int endMin = math.max(news1Hit ? news1Min + newsBuffer : -1, news2Hit ? news2Min + newsBuffer : -1)
+        newsText := "⚠ News block until " + clockMin(endMin) + " PHT"
+        newsCol := color.red
+    else if news1Min >= 0 or news2Min >= 0
+        newsText := "Clear · news set: " + (news1Min >= 0 ? clockMin(news1Min) : "") +
+             (news1Min >= 0 and news2Min >= 0 ? ", " : "") + (news2Min >= 0 ? clockMin(news2Min) : "")
+    string newsTip = "Signals are blocked " + str.tostring(newsBuffer) + " minutes either side of the news times you type in '1 · Quick settings'. TradingView cannot read a news calendar, so these are entered by hand."
+
+    // Title row: what this chart is set up to show.
+    string poiTxt = str.length(poiTf1) == 0 ? "none" : tfName(poiTf1) + (str.length(poiTf2) > 0 ? "+" + tfName(poiTf2) : "")
+    string mapTxt = "Zones " + tfName(zoneTf) + " · POI " + poiTxt + " · " +
+         (signalsOn ? "signals ON (" + tfName(timeframe.period) + ")" : entryChart ? "signals switched off" : "map only")
+    string mapTip = "This chart (" + tfName(timeframe.period) + ") shows " + tfName(zoneTf) + " zones. BUY/SELL arrows appear only on the 1m and 5m charts. Educational tool, not financial advice: there is no peer-reviewed evidence that order blocks or fair value gaps beat random zones."
+
+    // Bias row (filled in at milestone 6).
+    string biasTxt = tfName(biasTf1) + ": —" + (str.length(biasTf2) > 0 ? " · " + tfName(biasTf2) + ": —" : "")
+
+    dashRow(dash, 0, "XAU OB", mapTxt, dashText, mapTip)
+    dashRow(dash, 1, "Bias", biasTxt, color.new(dashText, 30), "Higher-timeframe trend from swing structure. Added in milestone 6.")
+    dashRow(dash, 2, "Killzone", kzText, kzCol, kzTip)
+    dashRow(dash, 3, "News", newsText, newsCol, newsTip)
+    dashRow(dash, 4, "Setup", "Zones arrive in milestone 4", color.new(dashText, 30), "The nearest active order block and what it is waiting for.")
+    dashRow(dash, 5, "Last signal", "—", color.new(dashText, 30), "The most recent BUY or SELL with entry, stop, targets and lot size. Added in milestone 8.")
+    if showStats
+        dashRow(dash, 6, "Stats", "No signals yet", color.new(dashText, 30), "Signals, TP1 hits, stop hits, win % and average R on the loaded bars. Added in milestone 9.")
